@@ -219,6 +219,7 @@ pub struct App {
     selection_target_y: f32,
     scroll_y: f32,
     scroll_target_y: f32,
+    programmatic_scroll: Option<(f32, f32)>,
     results_viewport_h: Option<f32>,
     last_frame: Option<Instant>,
     last_polled_clip_id: Option<String>,
@@ -306,6 +307,7 @@ impl App {
             selection_target_y: 0.0,
             scroll_y: 0.0,
             scroll_target_y: 0.0,
+            programmatic_scroll: None,
             results_viewport_h: None,
             last_frame: None,
             last_polled_clip_id: None,
@@ -359,11 +361,24 @@ impl App {
         theme::resolve_theme(self.config.theme, self.system_dark, &self.config.accent_hex).1
     }
 
+    fn is_scroll_animating(&self) -> bool {
+        (self.scroll_y - self.scroll_target_y).abs() > 0.25
+    }
+
+    fn track_programmatic_scroll(&mut self, from_y: f32, to_y: f32) {
+        let lo = from_y.min(to_y).max(0.0);
+        let hi = from_y.max(to_y).max(0.0);
+        self.programmatic_scroll = Some(match self.programmatic_scroll {
+            Some((prev_lo, prev_hi)) => (prev_lo.min(lo), prev_hi.max(hi)),
+            None => (lo, hi),
+        });
+    }
+
     fn is_animating(&self) -> bool {
         self.window_id.is_some()
             && matches!(self.mode, PaletteMode::Search | PaletteMode::Clipboard)
             && ((self.selection_y - self.selection_target_y).abs() > 0.25
-                || (self.scroll_y - self.scroll_target_y).abs() > 0.25)
+                || self.is_scroll_animating())
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
@@ -453,6 +468,7 @@ impl App {
                     self.selection_target_y = 0.0;
                     self.scroll_target_y = 0.0;
                     if snap {
+                        self.track_programmatic_scroll(self.scroll_y, 0.0);
                         self.selection_y = 0.0;
                         self.scroll_y = 0.0;
                         self.last_frame = None;
@@ -463,6 +479,8 @@ impl App {
                                 y: Some(0.0),
                             },
                         );
+                    } else if self.scroll_y > 0.25 {
+                        self.track_programmatic_scroll(self.scroll_y, 0.0);
                     }
                     return Task::none();
                 }
@@ -515,6 +533,7 @@ impl App {
         );
 
         if snap {
+            self.track_programmatic_scroll(self.scroll_y, self.scroll_target_y);
             self.selection_y = self.selection_target_y;
             self.scroll_y = self.scroll_target_y;
             self.last_frame = None;
@@ -526,6 +545,9 @@ impl App {
                 },
             )
         } else {
+            if self.is_scroll_animating() {
+                self.track_programmatic_scroll(self.scroll_y, self.scroll_target_y);
+            }
             Task::none()
         }
     }
@@ -599,6 +621,7 @@ impl App {
         if let Some(mode) = target_mode {
             self.mode = mode;
             self.results_viewport_h = None;
+            self.programmatic_scroll = None;
             if matches!(self.mode, PaletteMode::Search | PaletteMode::Clipboard) {
                 self.query.clear();
                 self.selected_index = 0;
@@ -642,6 +665,7 @@ impl App {
 
     fn hide_window(&mut self) -> Task<Message> {
         self.opened_at = None;
+        self.programmatic_scroll = None;
         self.icon_cache.trim_if_large(MAX_CACHED_ICONS);
         if let Some(id) = self.window_id.take() {
             window::close(id)
@@ -872,6 +896,7 @@ impl App {
                 self.query.clear();
                 self.selected_index = 0;
                 self.results_viewport_h = None;
+                self.programmatic_scroll = None;
                 let snap = self.sync_selection_target(true);
                 Task::batch([snap, operation::focus(self.search_input_id.clone())])
             }
@@ -931,6 +956,7 @@ impl App {
                 });
                 self.mode = PaletteMode::Search;
                 self.results_viewport_h = None;
+                self.programmatic_scroll = None;
                 let snap = self.sync_selection_target(true);
                 if interactive {
                     Task::batch([snap, operation::focus(self.script_stdin_id.clone())])
@@ -999,6 +1025,7 @@ impl App {
                 self.filter = self.filter.next();
                 self.selected_index = 0;
                 self.results_viewport_h = None;
+                self.programmatic_scroll = None;
                 self.recompute_search();
                 let snap = self.sync_selection_target(true);
                 return Task::batch([self.ensure_visible_icons(), snap]);
@@ -1190,6 +1217,7 @@ impl App {
                         run.cancel = None;
                         if was_interactive {
                             self.results_viewport_h = None;
+                            self.programmatic_scroll = None;
                         }
                     }
                 }
@@ -1240,12 +1268,14 @@ impl App {
                     self.query = new_query.trim_start_matches("cb ").to_string();
                     self.selected_index = 0;
                     self.results_viewport_h = None;
+                    self.programmatic_scroll = None;
                     return self.sync_selection_target(true);
                 }
                 self.query = new_query;
                 self.selected_index = 0;
                 if self.mode == PaletteMode::Search {
                     self.results_viewport_h = None;
+                    self.programmatic_scroll = None;
                     self.recompute_search();
                     let snap = self.sync_selection_target(true);
                     return Task::batch([self.ensure_visible_icons(), snap]);
@@ -1257,6 +1287,7 @@ impl App {
                 self.filter = filter;
                 self.selected_index = 0;
                 self.results_viewport_h = None;
+                self.programmatic_scroll = None;
                 self.recompute_search();
                 let snap = self.sync_selection_target(true);
                 Task::batch([
@@ -1270,6 +1301,7 @@ impl App {
                 self.query.clear();
                 self.selected_index = 0;
                 self.results_viewport_h = None;
+                self.programmatic_scroll = None;
                 if self.mode == PaletteMode::Search {
                     self.recompute_search();
                 }
@@ -1302,10 +1334,15 @@ impl App {
                 offset_y,
                 viewport_h,
             } => {
-                self.scroll_y = offset_y.max(0.0);
-                self.scroll_target_y = self.scroll_y;
-                if viewport_h > 0.0 {
-                    self.results_viewport_h = Some(viewport_h);
+                if reconcile_results_scrolled(
+                    &mut self.scroll_y,
+                    &mut self.scroll_target_y,
+                    &mut self.results_viewport_h,
+                    &mut self.programmatic_scroll,
+                    offset_y,
+                    viewport_h,
+                ) {
+                    let _ = self.sync_selection_target(false);
                 }
                 Task::none()
             }
@@ -1520,6 +1557,7 @@ impl App {
                     self.query.clear();
                     self.selected_index = 0;
                     self.results_viewport_h = None;
+                    self.programmatic_scroll = None;
                     self.recompute_search();
                     let verb = if updated { "Updated" } else { "Added" };
                     self.set_toast(format!("{verb} script \"{title}\""), false);
@@ -1735,6 +1773,7 @@ impl App {
                     let _ = cancel.send(());
                 }
                 self.results_viewport_h = None;
+                self.programmatic_scroll = None;
                 self.sync_selection_target(true)
             }
             Message::ScriptStdinChanged(val) => {
@@ -1812,6 +1851,7 @@ impl App {
                 }
 
                 if (self.scroll_y - prev_scroll).abs() > 0.01 {
+                    self.track_programmatic_scroll(prev_scroll, self.scroll_y);
                     operation::scroll_to(
                         self.results_scroll_id.clone(),
                         AbsoluteOffset {
@@ -1839,12 +1879,14 @@ impl App {
                     self.query.clear();
                     self.selected_index = 0;
                     self.results_viewport_h = None;
+                    self.programmatic_scroll = None;
                     self.recompute_search();
                     let snap = self.sync_selection_target(true);
                     Task::batch([snap, operation::focus(self.search_input_id.clone())])
                 } else if self.script_run.as_ref().is_some_and(|r| !r.running) {
                     self.script_run = None;
                     self.results_viewport_h = None;
+                    self.programmatic_scroll = None;
                     self.sync_selection_target(true)
                 } else {
                     self.hide_window()
@@ -1856,6 +1898,39 @@ impl App {
     pub fn view(&self, _id: window::Id) -> Element<'_, Message> {
         view::render(self)
     }
+}
+
+fn reconcile_results_scrolled(
+    scroll_y: &mut f32,
+    scroll_target_y: &mut f32,
+    results_viewport_h: &mut Option<f32>,
+    programmatic_scroll: &mut Option<(f32, f32)>,
+    offset_y: f32,
+    viewport_h: f32,
+) -> bool {
+    let clamped = offset_y.max(0.0);
+    let viewport_changed =
+        viewport_h > 0.0 && results_viewport_h.is_none_or(|prev| (prev - viewport_h).abs() > 0.5);
+    if viewport_h > 0.0 {
+        *results_viewport_h = Some(viewport_h);
+    }
+
+    let is_echo =
+        programmatic_scroll.is_some_and(|(lo, hi)| clamped >= lo - 2.0 && clamped <= hi + 2.0);
+    if is_echo {
+        if (*scroll_y - *scroll_target_y).abs() <= 0.25 {
+            *scroll_y = clamped;
+            *scroll_target_y = clamped;
+            *programmatic_scroll = None;
+            return false;
+        }
+        return viewport_changed;
+    }
+
+    *programmatic_scroll = None;
+    *scroll_y = clamped;
+    *scroll_target_y = clamped;
+    false
 }
 
 fn compute_scroll_target(
@@ -1888,6 +1963,74 @@ fn compute_scroll_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn programmatic_scroll_ignores_echoes_until_settled_and_allows_manual_scroll() {
+        let mut scroll_y = 0.0_f32;
+        let mut scroll_target_y = 116.0_f32;
+        let mut viewport_h = Some(364.0_f32);
+        let mut programmatic_scroll = Some((0.0_f32, 116.0_f32));
+
+        // Simulate intermediate on_scroll echoes emitted by operation::scroll_to.
+        for echo in [11.0_f32, 25.0, 60.0] {
+            let resync = reconcile_results_scrolled(
+                &mut scroll_y,
+                &mut scroll_target_y,
+                &mut viewport_h,
+                &mut programmatic_scroll,
+                echo,
+                364.0,
+            );
+            assert!(!resync);
+            assert_eq!(scroll_target_y, 116.0);
+            assert_eq!(scroll_y, 0.0);
+            assert!(programmatic_scroll.is_some());
+        }
+
+        // Animation finishes at target; final echo settles and clears range.
+        scroll_y = 116.0;
+        let resync = reconcile_results_scrolled(
+            &mut scroll_y,
+            &mut scroll_target_y,
+            &mut viewport_h,
+            &mut programmatic_scroll,
+            116.0,
+            364.0,
+        );
+        assert!(!resync);
+        assert_eq!(scroll_y, 116.0);
+        assert_eq!(scroll_target_y, 116.0);
+        assert!(programmatic_scroll.is_none());
+
+        // Subsequent manual wheel scroll updates both scroll_y and scroll_target_y.
+        let resync = reconcile_results_scrolled(
+            &mut scroll_y,
+            &mut scroll_target_y,
+            &mut viewport_h,
+            &mut programmatic_scroll,
+            200.0,
+            364.0,
+        );
+        assert!(!resync);
+        assert_eq!(scroll_y, 200.0);
+        assert_eq!(scroll_target_y, 200.0);
+        assert!(programmatic_scroll.is_none());
+
+        // Viewport change mid-scroll requests resync of target.
+        scroll_y = 0.0;
+        scroll_target_y = 116.0;
+        programmatic_scroll = Some((0.0, 116.0));
+        let resync = reconcile_results_scrolled(
+            &mut scroll_y,
+            &mut scroll_target_y,
+            &mut viewport_h,
+            &mut programmatic_scroll,
+            20.0,
+            350.0,
+        );
+        assert!(resync);
+        assert_eq!(viewport_h, Some(350.0));
+    }
 
     #[test]
     fn arrow_scroll_keeps_every_selected_row_inside_viewport() {
