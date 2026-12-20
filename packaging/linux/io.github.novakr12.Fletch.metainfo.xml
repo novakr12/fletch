@@ -26,7 +26,7 @@
   <releases>
     <release version="0.1.1" date="2026-12-20">
       <description>
-        <p>Stability, performance, memory usage, and security improvements across core and UI.</p>
+        <p>Stability, performance, memory usage, security improvements, and GUI-editable keybinds across core and UI.</p>
       </description>
     </release>
     <release version="0.1.0" date="2026-12-20">

@@ -76,7 +76,7 @@ desktop-file-validate \
 
 %changelog
 * Sun Dec 20 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.1-1
-- Stability, performance, memory usage, and security improvements across core and UI
+- Stability, performance, memory usage, security improvements, and GUI-editable keybinds across core and UI
 
 * Sun Dec 20 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.0-1
 - Initial release of Fletch

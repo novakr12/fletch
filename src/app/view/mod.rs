@@ -228,7 +228,7 @@ fn view_header(app: &App, palette: Palette) -> Element<'_, Message> {
             let clip_pill = button(
                 row![
                     text(format!("Clipboard ({clip_count})")).size(11),
-                    kbd(palette, "Alt+V"),
+                    kbd(palette, &app.parsed_keybinds.toggle_clipboard_label),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
@@ -244,9 +244,12 @@ fn view_header(app: &App, palette: Palette) -> Element<'_, Message> {
             right.into()
         }
         PaletteMode::Clipboard => button(
-            row![text("Search").size(11), kbd(palette, "Alt+V")]
-                .spacing(6)
-                .align_y(Alignment::Center),
+            row![
+                text("Search").size(11),
+                kbd(palette, &app.parsed_keybinds.toggle_clipboard_label),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
         )
         .padding([4, 9])
         .style(theme::subtle_button(palette))
@@ -284,9 +287,9 @@ fn view_footer(app: &App, palette: Palette) -> Element<'_, Message> {
             PaletteMode::Search if app.filter == SearchFilter::Scripts => row![
                 key_hint(palette, "↑↓", "Move"),
                 key_hint(palette, "↵", "Run"),
-                key_hint(palette, "Ctrl+E", "Edit"),
-                key_hint(palette, "Ctrl+Del", "Remove"),
-                key_hint(palette, "Tab", "Filter"),
+                key_hint(palette, &app.parsed_keybinds.edit_script_label, "Edit"),
+                key_hint(palette, &app.parsed_keybinds.delete_script_label, "Remove"),
+                key_hint(palette, &app.parsed_keybinds.next_filter_label, "Filter"),
             ]
             .spacing(12)
             .align_y(Alignment::Center)
@@ -295,8 +298,12 @@ fn view_footer(app: &App, palette: Palette) -> Element<'_, Message> {
                 key_hint(palette, "↑↓", "Move"),
                 key_hint(palette, "↵", "Open"),
                 key_hint(palette, "Ctrl+↵", "Reveal"),
-                key_hint(palette, "Alt+V", "Clipboard"),
-                key_hint(palette, "Tab", "Filter"),
+                key_hint(
+                    palette,
+                    &app.parsed_keybinds.toggle_clipboard_label,
+                    "Clipboard"
+                ),
+                key_hint(palette, &app.parsed_keybinds.next_filter_label, "Filter"),
             ]
             .spacing(12)
             .align_y(Alignment::Center)

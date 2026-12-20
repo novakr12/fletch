@@ -3,6 +3,7 @@
 mod app;
 mod hotkey;
 mod icons;
+mod keybinds;
 mod theme;
 mod tray;
 

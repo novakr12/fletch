@@ -1,9 +1,42 @@
 use crate::app::{App, Message};
+use crate::keybinds::KeybindTarget;
 use crate::theme::{self, ACCENT_PRESETS, Palette};
 use fletch_core::config::{self, ThemeMode};
 use iced::font::Font;
-use iced::widget::{button, column, container, row, scrollable, space, text};
+use iced::widget::{Column, button, column, container, row, scrollable, space, text};
 use iced::{Alignment, Element, Fill, Padding};
+
+fn keybind_row<'a>(app: &'a App, palette: Palette, target: KeybindTarget) -> Element<'a, Message> {
+    let recording = app.recording_keybind == Some(target);
+    let label = if recording {
+        "Press keys… (Esc)".to_string()
+    } else {
+        target.get(&app.config).to_string()
+    };
+
+    let bind_btn = if recording {
+        button(text(label).size(11))
+            .padding([4, 10])
+            .style(theme::accent_button(palette))
+            .on_press(Message::StartRecordKeybind(target))
+    } else {
+        button(text(label).size(11).font(Font::MONOSPACE))
+            .padding([4, 10])
+            .style(theme::subtle_button(palette))
+            .on_press(Message::StartRecordKeybind(target))
+    };
+
+    row![
+        text(target.label())
+            .size(12)
+            .color(palette.text)
+            .width(Fill),
+        bind_btn,
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .into()
+}
 
 pub(super) fn view_settings_body(app: &App, palette: Palette) -> Element<'_, Message> {
     let mut theme_row = row![text("Theme").size(13).color(palette.text).width(140)].spacing(8);
@@ -105,30 +138,95 @@ pub(super) fn view_settings_body(app: &App, palette: Palette) -> Element<'_, Mes
     .spacing(10)
     .align_y(Alignment::Center);
 
+    let mut keybinds_col = Column::new().spacing(8).push(
+        row![
+            text("Keybinds").size(13).color(palette.text).width(Fill),
+            button(text("Reset Defaults").size(11))
+                .padding([4, 10])
+                .style(theme::subtle_button(palette))
+                .on_press(Message::ResetKeybinds),
+        ]
+        .align_y(Alignment::Center),
+    );
+    for target in KeybindTarget::IN_APP {
+        keybinds_col = keybinds_col.push(keybind_row(app, palette, target));
+    }
+    let keybinds_box = container(keybinds_col)
+        .padding(14)
+        .width(Fill)
+        .style(theme::preview_panel(palette));
+
     let cfg_path = config::config_path().display().to_string();
     let scripts_path = config::scripts_dir().display().to_string();
 
-    let info_box = container(
-        column![
-            text("Global Shortcuts").size(13).color(palette.text),
-            text("Linux / Wayland: bind `fletch --toggle` for launcher and `fletch --clipboard` for clipboard history. Windows registers Alt+Space automatically.")
-                .size(12)
-                .color(palette.muted),
-            space().height(6),
+    let mut global_col = Column::new()
+        .spacing(6)
+        .push(text("Global Shortcuts").size(13).color(palette.text));
+
+    #[cfg(target_os = "windows")]
+    {
+        global_col = global_col
+            .push(
+                text("Click a shortcut below and press your new key combination. Applied immediately.")
+                    .size(12)
+                    .color(palette.muted),
+            )
+            .push(space().height(2))
+            .push(keybind_row(app, palette, KeybindTarget::GlobalLauncher))
+            .push(keybind_row(app, palette, KeybindTarget::GlobalClipboard));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let cli_bind_row = |label: &'static str, cmd: &'static str| {
+            row![
+                text(label).size(12).color(palette.text).width(120),
+                text(cmd)
+                    .size(11)
+                    .font(Font::MONOSPACE)
+                    .color(palette.muted)
+                    .width(Fill),
+                button(text("Copy").size(11))
+                    .padding([4, 10])
+                    .style(theme::subtle_button(palette))
+                    .on_press(Message::CopyCommand(
+                        cmd.to_string(),
+                        format!("Copied `{cmd}`"),
+                    )),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+        };
+        global_col = global_col
+            .push(
+                text("Linux / Wayland manages global shortcuts in your compositor settings. Bind these commands:")
+                    .size(12)
+                    .color(palette.muted),
+            )
+            .push(space().height(2))
+            .push(cli_bind_row("Toggle Launcher", "fletch --toggle"))
+            .push(cli_bind_row("Open Clipboard", "fletch --clipboard"));
+    }
+
+    global_col = global_col
+        .push(space().height(4))
+        .push(
             text(format!("Config:  {cfg_path}"))
                 .size(11)
                 .font(Font::MONOSPACE)
                 .color(palette.muted),
+        )
+        .push(
             text(format!("Scripts: {scripts_path}"))
                 .size(11)
                 .font(Font::MONOSPACE)
                 .color(palette.muted),
-        ]
-        .spacing(4),
-    )
-    .padding(14)
-    .width(Fill)
-    .style(theme::preview_panel(palette));
+        );
+
+    let info_box = container(global_col)
+        .padding(14)
+        .width(Fill)
+        .style(theme::preview_panel(palette));
 
     let version_row = row![
         text(format!("Fletch v{}", env!("CARGO_PKG_VERSION")))
@@ -143,6 +241,7 @@ pub(super) fn view_settings_body(app: &App, palette: Palette) -> Element<'_, Mes
             accent_section,
             behavior_row,
             index_row,
+            keybinds_box,
             info_box,
             version_row,
         ]

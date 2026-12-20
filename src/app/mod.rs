@@ -4,6 +4,7 @@ mod scroll;
 mod view;
 
 use crate::icons::{self, IconCache};
+use crate::keybinds::{self, KeyChord, KeybindTarget, ParsedKeybinds, RecordOutcome};
 use crate::theme::{self, Palette};
 use crate::tray::TrayEvent;
 use actions::blocking_action;
@@ -11,7 +12,7 @@ use fletch_core::apps::AppEntry;
 use fletch_core::bangs::{self, BangMatch};
 use fletch_core::calc::{self, InstantResult};
 use fletch_core::clipboard::{self, ClipboardHistory, ClipboardKind, PolledClipboard};
-use fletch_core::config::{Config, ThemeMode};
+use fletch_core::config::{Config, Keybinds, ThemeMode};
 use fletch_core::files::{self, FileEntry};
 use fletch_core::frecency::FrecencyStore;
 use fletch_core::ipc::{self, IpcCommand};
@@ -179,6 +180,9 @@ pub enum Message {
         result: Result<(), String>,
     },
     CopyScriptOutput,
+    CopyCommand(String, String),
+    StartRecordKeybind(KeybindTarget),
+    ResetKeybinds,
     SetThemeMode(ThemeMode),
     SetAccentHex(String),
     ToggleCloseOnBlur,
@@ -221,6 +225,9 @@ pub struct Toast {
 
 pub struct App {
     pub(super) config: Config,
+    pub(super) parsed_keybinds: ParsedKeybinds,
+    pub(super) recording_keybind: Option<KeybindTarget>,
+    ipc_tx: mpsc::UnboundedSender<IpcCommand>,
     pub(super) frecency: FrecencyStore,
     pub(super) clipboard: ClipboardHistory,
     pub(super) apps: Vec<AppEntry>,
@@ -272,6 +279,7 @@ pub struct App {
 impl App {
     pub fn boot(start_hidden: bool, initial_mode: PaletteMode) -> (Self, Task<Message>) {
         let config = Config::load();
+        let parsed_keybinds = ParsedKeybinds::from_config(&config);
         let frecency = FrecencyStore::load();
         let clipboard = ClipboardHistory::load();
         let system_commands = system::builtin_system_commands(None);
@@ -309,8 +317,8 @@ impl App {
             }
         });
 
-        // Wire Windows global hotkey (no-op on Linux where compositors bind `fletch --toggle`).
-        crate::hotkey::start(&config.hotkey, ipc_tx);
+        // Wire Windows global hotkeys (no-op on Linux where compositors bind `fletch --toggle`).
+        crate::hotkey::start(&config.hotkey, &config.clipboard_hotkey, ipc_tx.clone());
 
         // Wire system tray icon.
         let ext_tx_for_app = ext_tx.clone();
@@ -327,6 +335,9 @@ impl App {
 
         let mut app = Self {
             config,
+            parsed_keybinds,
+            recording_keybind: None,
+            ipc_tx,
             frecency,
             clipboard,
             apps: Vec::new(),
@@ -491,6 +502,7 @@ impl App {
 
     pub(super) fn switch_mode(&mut self, target: PaletteMode) -> Task<Message> {
         self.mode = target;
+        self.recording_keybind = None;
         self.query.clear();
         self.selected_index = 0;
         self.reset_scroll_state();
@@ -591,6 +603,7 @@ impl App {
 
     pub(super) fn hide_window(&mut self) -> Task<Message> {
         self.opened_at = None;
+        self.recording_keybind = None;
         self.reset_scroll_state();
         if self.script_run.as_ref().is_some_and(|r| !r.running) {
             self.script_run = None;
@@ -622,10 +635,65 @@ impl App {
                 .is_some_and(|r| r.running && r.interactive)
     }
 
+    fn apply_recorded_keybind(&mut self, target: KeybindTarget, chord: KeyChord) {
+        let formatted = chord.format();
+        let peers: &[KeybindTarget] = if target.is_global() {
+            &KeybindTarget::GLOBAL
+        } else {
+            &KeybindTarget::IN_APP
+        };
+        for &peer in peers {
+            if peer == target {
+                continue;
+            }
+            let same = if target.is_global() {
+                KeyChord::parse(peer.get(&self.config)) == Some(chord)
+            } else {
+                self.parsed_keybinds.chord_for(peer) == Some(chord)
+            };
+            if same {
+                self.set_toast(
+                    format!("{formatted} is already bound to {}", peer.label()),
+                    true,
+                );
+                return;
+            }
+        }
+
+        target.set(&mut self.config, formatted.clone());
+        self.recording_keybind = None;
+        self.parsed_keybinds = ParsedKeybinds::from_config(&self.config);
+        self.save_config();
+        if target.is_global() {
+            crate::hotkey::reload(
+                &self.config.hotkey,
+                &self.config.clipboard_hotkey,
+                self.ipc_tx.clone(),
+            );
+        }
+        self.set_toast(format!("Updated {} to {formatted}", target.label()), false);
+    }
+
     fn handle_key(&mut self, event: keyboard::Event) -> Task<Message> {
         let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
             return Task::none();
         };
+
+        if let Some(target) = self.recording_keybind {
+            match keybinds::record_from_event(&key, modifiers, target.is_global()) {
+                RecordOutcome::Cancel => {
+                    self.recording_keybind = None;
+                }
+                RecordOutcome::IgnoreModifier => {}
+                RecordOutcome::Invalid(msg) => {
+                    self.set_toast(msg, true);
+                }
+                RecordOutcome::Recorded(chord) => {
+                    self.apply_recorded_keybind(target, chord);
+                }
+            }
+            return Task::none();
+        }
 
         if matches!(key, Key::Named(Named::Escape)) {
             return self.update(Message::Back);
@@ -644,52 +712,84 @@ impl App {
             return Task::none();
         }
 
-        if modifiers.control() && matches!(&key, Key::Character(c) if c.as_str() == ",") {
+        if self.parsed_keybinds.open_settings.matches(&key, modifiers) {
             return self.switch_mode(PaletteMode::Settings);
         }
 
-        // Toggle Clipboard History via Alt+V, Alt+C, or Ctrl+Shift+V.
-        if let Key::Character(ref c) = key {
-            let lower = c.to_ascii_lowercase();
-            let toggle_clip = (modifiers.alt() && matches!(lower.as_str(), "v" | "c"))
-                || (modifiers.control() && modifiers.shift() && lower == "v");
-            if toggle_clip {
-                let target = if self.mode == PaletteMode::Clipboard {
-                    PaletteMode::Search
-                } else {
-                    PaletteMode::Clipboard
-                };
-                return self.switch_mode(target);
-            }
+        if self
+            .parsed_keybinds
+            .toggle_clipboard
+            .matches(&key, modifiers)
+        {
+            let target = if self.mode == PaletteMode::Clipboard {
+                PaletteMode::Search
+            } else {
+                PaletteMode::Clipboard
+            };
+            return self.switch_mode(target);
+        }
 
-            // Quick-paste items 1..9 in Clipboard mode via Alt+1..Alt+9.
-            if self.mode == PaletteMode::Clipboard
-                && modifiers.alt()
-                && lower.len() == 1
-                && let Some(digit) = lower.chars().next().and_then(|ch| ch.to_digit(10))
-                && (1..=9).contains(&digit)
+        if self.mode == PaletteMode::Search
+            && self.parsed_keybinds.next_filter.matches(&key, modifiers)
+        {
+            self.filter = self.filter.next();
+            self.selected_index = 0;
+            self.reset_scroll_state();
+            self.recompute_search();
+            let snap = self.sync_selection_target(true);
+            return Task::batch([self.ensure_visible_icons(), snap]);
+        }
+
+        if self.mode == PaletteMode::Search
+            && self.parsed_keybinds.edit_script.matches(&key, modifiers)
+        {
+            let offset = usize::from(self.has_instant_card());
+            if self.selected_index >= offset
+                && let Some(ranked) = self.cached_results.get(self.selected_index - offset)
+                && let SearchItem::Script(script) = &ranked.item
             {
-                let idx = (digit - 1) as usize;
-                if let Some(id) = self
-                    .cached_clipboard_indices
-                    .get(idx)
-                    .and_then(|&i| self.clipboard.items.get(i))
-                    .map(|item| item.id.clone())
-                {
-                    return self.update(Message::ClipboardSelect(id));
-                }
+                let script = script.clone();
+                return self.update(Message::OpenEditScript(script));
+            }
+            return Task::none();
+        }
+
+        if self.mode == PaletteMode::Search
+            && self.parsed_keybinds.delete_script.matches(&key, modifiers)
+        {
+            let offset = usize::from(self.has_instant_card());
+            if self.selected_index >= offset
+                && let Some(ranked) = self.cached_results.get(self.selected_index - offset)
+                && let SearchItem::Script(script) = &ranked.item
+            {
+                return self.update(Message::DeleteScript(
+                    script.path.clone(),
+                    script.title.clone(),
+                ));
+            }
+            return Task::none();
+        }
+
+        // Quick-paste items 1..9 in Clipboard mode via Alt+1..Alt+9.
+        if self.mode == PaletteMode::Clipboard
+            && modifiers.alt()
+            && let Key::Character(ref c) = key
+            && c.len() == 1
+            && let Some(digit) = c.chars().next().and_then(|ch| ch.to_digit(10))
+            && (1..=9).contains(&digit)
+        {
+            let idx = (digit - 1) as usize;
+            if let Some(id) = self
+                .cached_clipboard_indices
+                .get(idx)
+                .and_then(|&i| self.clipboard.items.get(i))
+                .map(|item| item.id.clone())
+            {
+                return self.update(Message::ClipboardSelect(id));
             }
         }
 
         match key {
-            Key::Named(Named::Tab) if self.mode == PaletteMode::Search => {
-                self.filter = self.filter.next();
-                self.selected_index = 0;
-                self.reset_scroll_state();
-                self.recompute_search();
-                let snap = self.sync_selection_target(true);
-                return Task::batch([self.ensure_visible_icons(), snap]);
-            }
             Key::Named(Named::ArrowDown) => {
                 return self.move_selection(1);
             }
@@ -717,34 +817,6 @@ impl App {
                     .map(|i| i.id.clone())
                 {
                     return self.update(Message::ClipboardDelete(id));
-                }
-            }
-            Key::Character(ref c)
-                if self.mode == PaletteMode::Search
-                    && modifiers.control()
-                    && matches!(c.as_str(), "e" | "E") =>
-            {
-                let offset = usize::from(self.has_instant_card());
-                if self.selected_index >= offset
-                    && let Some(ranked) = self.cached_results.get(self.selected_index - offset)
-                    && let SearchItem::Script(script) = &ranked.item
-                {
-                    let script = script.clone();
-                    return self.update(Message::OpenEditScript(script));
-                }
-            }
-            Key::Named(Named::Delete)
-                if self.mode == PaletteMode::Search && modifiers.control() =>
-            {
-                let offset = usize::from(self.has_instant_card());
-                if self.selected_index >= offset
-                    && let Some(ranked) = self.cached_results.get(self.selected_index - offset)
-                    && let SearchItem::Script(script) = &ranked.item
-                {
-                    return self.update(Message::DeleteScript(
-                        script.path.clone(),
-                        script.title.clone(),
-                    ));
                 }
             }
             Key::Named(Named::Enter) => {
@@ -1291,6 +1363,31 @@ impl App {
                 let label = format!("Copied {} output", run.title);
                 self.copy_and_toast(output, label, false)
             }
+            Message::CopyCommand(cmd, label) => self.copy_and_toast(cmd, label, false),
+            Message::StartRecordKeybind(target) => {
+                if self.recording_keybind == Some(target) {
+                    self.recording_keybind = None;
+                } else {
+                    self.recording_keybind = Some(target);
+                }
+                Task::none()
+            }
+            Message::ResetKeybinds => {
+                let defaults = Config::default();
+                self.config.hotkey = defaults.hotkey;
+                self.config.clipboard_hotkey = defaults.clipboard_hotkey;
+                self.config.keybinds = Keybinds::default();
+                self.recording_keybind = None;
+                self.parsed_keybinds = ParsedKeybinds::from_config(&self.config);
+                self.save_config();
+                crate::hotkey::reload(
+                    &self.config.hotkey,
+                    &self.config.clipboard_hotkey,
+                    self.ipc_tx.clone(),
+                );
+                self.set_toast("Reset keybinds to defaults", false);
+                Task::none()
+            }
             Message::SetThemeMode(mode) => {
                 self.config.theme = mode;
                 self.refresh_theme();
@@ -1539,7 +1636,10 @@ impl App {
                 Task::none()
             }
             Message::Back => {
-                if self.mode != PaletteMode::Search {
+                if self.recording_keybind.is_some() {
+                    self.recording_keybind = None;
+                    Task::none()
+                } else if self.mode != PaletteMode::Search {
                     self.switch_mode(PaletteMode::Search)
                 } else if self.script_run.as_ref().is_some_and(|r| !r.running) {
                     self.script_run = None;

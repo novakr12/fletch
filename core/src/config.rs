@@ -29,8 +29,32 @@ pub struct Snippet {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct Keybinds {
+    pub toggle_clipboard: String,
+    pub open_settings: String,
+    pub edit_script: String,
+    pub delete_script: String,
+    pub next_filter: String,
+}
+
+impl Default for Keybinds {
+    fn default() -> Self {
+        Self {
+            toggle_clipboard: "Alt+V".to_string(),
+            open_settings: "Ctrl+,".to_string(),
+            edit_script: "Ctrl+E".to_string(),
+            delete_script: "Ctrl+Delete".to_string(),
+            next_filter: "Tab".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Config {
     pub hotkey: String,
+    pub clipboard_hotkey: String,
+    pub keybinds: Keybinds,
     pub theme: ThemeMode,
     pub accent_hex: String,
     pub max_results: usize,
@@ -48,6 +72,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             hotkey: "Alt+Space".to_string(),
+            clipboard_hotkey: "Alt+Shift+V".to_string(),
+            keybinds: Keybinds::default(),
             theme: ThemeMode::Dark,
             accent_hex: "#7C5CFF".to_string(),
             max_results: 12,
@@ -158,6 +184,14 @@ mod tests {
         let path = temp_config_path("roundtrip");
         let cfg = Config {
             hotkey: "Super+Space".to_string(),
+            clipboard_hotkey: "Ctrl+Shift+V".to_string(),
+            keybinds: Keybinds {
+                toggle_clipboard: "Alt+C".to_string(),
+                open_settings: "Ctrl+P".to_string(),
+                edit_script: "F2".to_string(),
+                delete_script: "Shift+Delete".to_string(),
+                next_filter: "Ctrl+Tab".to_string(),
+            },
             theme: ThemeMode::Light,
             accent_hex: "#00B894".to_string(),
             max_results: 20,
@@ -204,6 +238,8 @@ mod tests {
         assert_eq!(cfg.theme, ThemeMode::System);
         assert_eq!(cfg.max_results, 7);
         assert_eq!(cfg.hotkey, "Alt+Space");
+        assert_eq!(cfg.clipboard_hotkey, "Alt+Shift+V");
+        assert_eq!(cfg.keybinds, Keybinds::default());
         assert!(cfg.close_on_blur);
     }
 }
