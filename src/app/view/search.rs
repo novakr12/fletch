@@ -5,7 +5,9 @@ use crate::app::{App, Message, ROW_GAP, ROW_HEIGHT};
 use crate::theme::{self, Palette};
 use iced::font::{self, Font};
 use iced::widget::text::{Span, Wrapping};
-use iced::widget::{Column, button, column, container, image, rich_text, row, space, span, text};
+use iced::widget::{
+    Column, button, column, container, image, mouse_area, rich_text, row, space, span, text,
+};
 use iced::{Alignment, Color, ContentFit, Element, Fill, Padding};
 
 fn view_filter_strip(app: &App, palette: Palette) -> Element<'_, Message> {
@@ -410,12 +412,12 @@ fn view_result_row<'a>(
     .padding(0)
     .width(Fill)
     .height(ROW_HEIGHT)
-    .style(theme::list_row_button(palette))
     .on_press(Message::ActivateResult(idx));
 
     if app.filter == SearchFilter::Scripts
         && let SearchItem::Script(script) = &ranked.item
     {
+        let main_btn = main_btn.style(theme::transparent_row_button(palette));
         let edit_btn = button(text("Edit").size(11))
             .padding([4, 8])
             .style(theme::subtle_button(palette))
@@ -427,7 +429,7 @@ fn view_result_row<'a>(
                 script.path.clone(),
                 script.title.clone(),
             ));
-        row![main_btn, edit_btn, del_btn]
+        let row_widget = row![main_btn, edit_btn, del_btn]
             .spacing(6)
             .align_y(Alignment::Center)
             .padding(Padding {
@@ -436,9 +438,15 @@ fn view_result_row<'a>(
                 bottom: 0.0,
                 left: 0.0,
             })
-            .height(ROW_HEIGHT)
-            .into()
+            .height(ROW_HEIGHT);
+
+        mouse_area(container(row_widget).width(Fill).height(ROW_HEIGHT).style(
+            theme::row_hover_container(palette, app.hovered_script_row == Some(idx)),
+        ))
+        .on_enter(Message::ScriptRowHovered(idx))
+        .on_exit(Message::ScriptRowUnhovered(idx))
+        .into()
     } else {
-        main_btn.into()
+        main_btn.style(theme::list_row_button(palette)).into()
     }
 }

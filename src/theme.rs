@@ -285,6 +285,34 @@ pub fn list_row_button(palette: Palette) -> impl Fn(&Theme, button::Status) -> b
     }
 }
 
+pub fn row_hover_container(palette: Palette, hovered: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: hovered.then_some(Background::Color(palette.row_hover)),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: Radius::from(9.0),
+        },
+        ..Default::default()
+    }
+}
+
+pub fn transparent_row_button(
+    palette: Palette,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, _| button::Style {
+        background: None,
+        text_color: palette.text,
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: Radius::from(9.0),
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
 pub fn swatch_box(rgb: [u8; 3], border_color: Color) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(Background::Color(Color::from_rgb8(rgb[0], rgb[1], rgb[2]))),

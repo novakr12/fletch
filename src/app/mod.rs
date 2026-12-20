@@ -146,6 +146,8 @@ pub enum Message {
     ModeSelected(PaletteMode),
     ActivateInstant,
     ActivateResult(usize),
+    ScriptRowHovered(usize),
+    ScriptRowUnhovered(usize),
     RevealFile(PathBuf),
     ClipboardFocus(usize),
     ClipboardSelect(String),
@@ -274,6 +276,7 @@ pub struct App {
     pub(super) results_viewport_h: Option<f32>,
     pub(super) last_frame: Option<Instant>,
     pub(super) last_polled_clip_id: Option<String>,
+    pub(super) hovered_script_row: Option<usize>,
 }
 
 impl App {
@@ -384,6 +387,7 @@ impl App {
             results_viewport_h: None,
             last_frame: None,
             last_polled_clip_id: None,
+            hovered_script_row: None,
         };
         app.recompute_clipboard_filter();
 
@@ -503,6 +507,7 @@ impl App {
     pub(super) fn switch_mode(&mut self, target: PaletteMode) -> Task<Message> {
         self.mode = target;
         self.recording_keybind = None;
+        self.hovered_script_row = None;
         self.query.clear();
         self.selected_index = 0;
         self.reset_scroll_state();
@@ -604,6 +609,7 @@ impl App {
     pub(super) fn hide_window(&mut self) -> Task<Message> {
         self.opened_at = None;
         self.recording_keybind = None;
+        self.hovered_script_row = None;
         self.reset_scroll_state();
         if self.script_run.as_ref().is_some_and(|r| !r.running) {
             self.script_run = None;
@@ -734,6 +740,7 @@ impl App {
         {
             self.filter = self.filter.next();
             self.selected_index = 0;
+            self.hovered_script_row = None;
             self.reset_scroll_state();
             self.recompute_search();
             let snap = self.sync_selection_target(true);
@@ -999,6 +1006,7 @@ impl App {
             }
             Message::KeyPressed(ev) => self.handle_key(ev),
             Message::QueryChanged(new_query) => {
+                self.hovered_script_row = None;
                 if self.mode == PaletteMode::Search
                     && let Some(rest) = new_query.strip_prefix("cb ")
                 {
@@ -1032,6 +1040,7 @@ impl App {
                 self.mode = PaletteMode::Search;
                 self.filter = filter;
                 self.selected_index = 0;
+                self.hovered_script_row = None;
                 self.reset_scroll_state();
                 self.recompute_search();
                 let snap = self.sync_selection_target(true);
@@ -1044,6 +1053,16 @@ impl App {
             Message::ModeSelected(mode) => self.switch_mode(mode),
             Message::ActivateInstant => self.activate_instant(),
             Message::ActivateResult(idx) => self.activate_result(idx),
+            Message::ScriptRowHovered(idx) => {
+                self.hovered_script_row = Some(idx);
+                Task::none()
+            }
+            Message::ScriptRowUnhovered(idx) => {
+                if self.hovered_script_row == Some(idx) {
+                    self.hovered_script_row = None;
+                }
+                Task::none()
+            }
             Message::RevealFile(path) => {
                 let hide = self.hide_window();
                 let reveal = blocking_action(move || files::reveal_in_folder(&path), None);
@@ -1437,6 +1456,7 @@ impl App {
             }
             Message::ScriptsLoaded(scripts) => {
                 self.scripts = scripts;
+                self.hovered_script_row = None;
                 self.recompute_search();
                 self.sync_selection_target(true)
             }
