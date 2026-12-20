@@ -17,6 +17,7 @@ BuildRequires:  cargo
 BuildRequires:  rust
 BuildRequires:  gcc
 BuildRequires:  desktop-file-utils
+BuildRequires:  systemd-rpm-macros
 BuildRequires:  zstd
 
 Requires:       hicolor-icon-theme
