@@ -1,0 +1,49 @@
+pkgname=fletch
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Fast command palette, app launcher, clipboard hub, and script runner'
+arch=('x86_64' 'aarch64')
+url='https://github.com/novakr12/fletch'
+license=('AGPL-3.0-or-later')
+depends=(
+  'glibc'
+  'gcc-libs'
+  'hicolor-icon-theme'
+)
+optdepends=(
+  'wl-clipboard: Wayland clipboard integration'
+  'xclip: X11 clipboard integration'
+  'xdg-utils: open files and URLs'
+)
+makedepends=('cargo')
+options=('!lto')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --release --frozen
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 target/release/fletch \
+    "$pkgdir/usr/bin/fletch"
+  install -Dm644 packaging/linux/io.github.novakr12.Fletch.desktop \
+    "$pkgdir/usr/share/applications/io.github.novakr12.Fletch.desktop"
+  install -Dm644 packaging/linux/io.github.novakr12.Fletch.metainfo.xml \
+    "$pkgdir/usr/share/metainfo/io.github.novakr12.Fletch.metainfo.xml"
+  install -Dm644 packaging/linux/fletch.service \
+    "$pkgdir/usr/lib/systemd/user/fletch.service"
+  install -Dm644 assets/fletch.svg \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/io.github.novakr12.Fletch.svg"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

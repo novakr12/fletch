@@ -1,0 +1,58 @@
+# Fletch
+
+Fast, lightweight, local-first command palette for Linux and Windows — app launcher, clipboard hub, window switcher, and script runner in one native desktop app.
+
+## Features
+
+- **Unified search**: launch apps, switch open windows, and find files from a single fuzzy prompt.
+- **Instant tools**: calculator, unit conversions, color previews, timestamps, direct URLs, and `!bangs` web search.
+- **Clipboard history**: text and image capture with side-by-side previews, pinning, and quick paste.
+- **Script runner**: add, edit, and run custom scripts with live streaming output and interactive terminal prompts.
+- **Themes & accents**: dark, light, and system themes with monochrome and color accent presets.
+- **Low overhead**: native background daemon with system tray and minimal memory usage.
+
+## Install
+
+Download from [Releases](https://github.com/novakr12/fletch/releases):
+
+- **Debian / Ubuntu**: `sudo apt install ./fletch_<version>_amd64.deb`
+- **Linux tarball**: extract `fletch-<version>-x86_64-linux.tar.gz` and install `usr/`
+- **Fedora (COPR) & Arch (AUR)**: see [`packaging/README.md`](packaging/README.md)
+- **Windows**: run `fletch-<version>-x86_64-setup.exe` or extract `fletch-<version>-x86_64-portable.zip`
+- **Cargo**: `cargo install --path . --force`
+
+## Quick Setup
+
+- **Linux**: run `fletch --daemon` on login (or `systemctl --user enable --now fletch.service`), then bind hotkeys in your desktop or compositor to `fletch --toggle` and `fletch --clipboard`. For floating window rules, match app ID `io.github.novakr12.Fletch`.
+- **Windows**: the installer can start Fletch at sign-in and automatically registers `Alt+Space` (falling back to `Ctrl+Alt+Space`).
+
+Run `fletch --help` for all CLI flags (`--toggle`, `--show`, `--clipboard`, `--add-script`, `--reload`, `--quit`).
+
+## Shortcuts
+
+| Keys | Action |
+| --- | --- |
+| `↑` / `↓`, `Ctrl+J` / `Ctrl+K` | Move selection |
+| `Enter` | Open / copy selected item |
+| `Tab` | Cycle filter (`All` / `Apps` / `Windows` / `Files` / `Scripts`) |
+| `Alt+V` / `Alt+1`–`9` | Toggle clipboard / quick-copy entry |
+| `Ctrl+Enter` | Pin clipboard item / reveal file |
+| `Ctrl+E` / `Ctrl+Delete` | Edit / delete script |
+| `Ctrl+,` / `Esc` | Open settings / back or hide |
+
+## Scripts
+
+Add and edit scripts from the **Scripts** tab, via `fletch --add-script`, or by placing `.sh`, `.py`, `.js`, or `.ps1` files in `~/.config/fletch/scripts/` (`%APPDATA%\fletch\scripts\` on Windows). Optional `@fletch.*` header comments customize `title`, `description`, `mode` (`full`, `interactive`, `silent`), `arg`, and `timeout`.
+
+## Build from source
+
+Requires Rust (edition 2024):
+
+```bash
+cargo build --release --locked
+cargo test --workspace
+```
+
+## License
+
+[AGPL-3.0-or-later](LICENSE)

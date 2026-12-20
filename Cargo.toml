@@ -1,0 +1,44 @@
+[workspace]
+members = [".", "core"]
+resolver = "3"
+
+[package]
+name = "fletch"
+version = "0.1.0"
+edition = "2024"
+description = "Lightweight native command palette, app launcher, clipboard hub, and script runner"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/novakr12/fletch"
+publish = false
+
+[dependencies]
+iced = { version = "0.14", default-features = false, features = [
+    "crisp",
+    "image-without-codecs",
+    "linux-theme-detection",
+    "tiny-skia",
+    "tokio",
+    "wayland",
+    "x11",
+] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+fletch-core = { path = "core" }
+resvg = { version = "0.48", default-features = false }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = { version = "0.3", default-features = false, features = ["tokio"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+muda = { version = "0.22", default-features = false }
+tray-icon = { version = "0.27", default-features = false }
+windows-sys = { version = "0.61", features = [
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

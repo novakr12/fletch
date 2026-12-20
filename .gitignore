@@ -1,0 +1,13 @@
+/target
+/dist
+cargo-vendor
+__pycache__/
+*.pyc
+*.deb
+*.rpm
+*.srpm
+*.tar.gz
+*.tar.zst
+*.zip
+*.exe
+.DS_Store

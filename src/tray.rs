@@ -1,0 +1,186 @@
+use tokio::sync::mpsc::UnboundedSender;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayEvent {
+    Toggle,
+    OpenClipboard,
+    OpenSettings,
+    ReloadIndex,
+    Quit,
+}
+
+#[cfg(target_os = "linux")]
+pub fn start(tx: UnboundedSender<TrayEvent>) {
+    use ksni::menu::{MenuItem, StandardItem};
+    use ksni::{Icon, ToolTip, Tray, TrayMethods};
+
+    struct FletchTray {
+        tx: UnboundedSender<TrayEvent>,
+        icons: Vec<Icon>,
+    }
+
+    impl FletchTray {
+        fn send(&self, ev: TrayEvent) {
+            let _ = self.tx.send(ev);
+        }
+    }
+
+    impl Tray for FletchTray {
+        fn id(&self) -> String {
+            "io.github.novakr12.Fletch".to_string()
+        }
+
+        fn title(&self) -> String {
+            "Fletch".to_string()
+        }
+
+        fn icon_pixmap(&self) -> Vec<Icon> {
+            self.icons.clone()
+        }
+
+        fn tool_tip(&self) -> ToolTip {
+            ToolTip {
+                title: "Fletch".to_string(),
+                description: "Command palette & launcher".to_string(),
+                ..Default::default()
+            }
+        }
+
+        fn activate(&mut self, _x: i32, _y: i32) {
+            self.send(TrayEvent::Toggle);
+        }
+
+        fn menu(&self) -> Vec<MenuItem<Self>> {
+            vec![
+                StandardItem {
+                    label: "Toggle Fletch".to_string(),
+                    activate: Box::new(|this: &mut Self| this.send(TrayEvent::Toggle)),
+                    ..Default::default()
+                }
+                .into(),
+                StandardItem {
+                    label: "Clipboard History".to_string(),
+                    activate: Box::new(|this: &mut Self| this.send(TrayEvent::OpenClipboard)),
+                    ..Default::default()
+                }
+                .into(),
+                StandardItem {
+                    label: "Settings".to_string(),
+                    activate: Box::new(|this: &mut Self| this.send(TrayEvent::OpenSettings)),
+                    ..Default::default()
+                }
+                .into(),
+                StandardItem {
+                    label: "Reload Index".to_string(),
+                    activate: Box::new(|this: &mut Self| this.send(TrayEvent::ReloadIndex)),
+                    ..Default::default()
+                }
+                .into(),
+                MenuItem::Separator,
+                StandardItem {
+                    label: "Quit".to_string(),
+                    activate: Box::new(|this: &mut Self| this.send(TrayEvent::Quit)),
+                    ..Default::default()
+                }
+                .into(),
+            ]
+        }
+    }
+
+    let mut icons = Vec::new();
+    for px in [24u32, 48u32] {
+        if let Some(rgba) = crate::icons::app_logo_rgba(px) {
+            let argb: Vec<u8> = rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|[r, g, b, a]| [*a, *r, *g, *b])
+                .collect();
+            icons.push(Icon {
+                width: px as i32,
+                height: px as i32,
+                data: argb,
+            });
+        }
+    }
+
+    tokio::spawn(async move {
+        let tray = FletchTray { tx, icons };
+        let _ = tray.spawn().await;
+    });
+}
+
+#[cfg(target_os = "windows")]
+pub fn start(tx: UnboundedSender<TrayEvent>) {
+    use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+    use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, GetMessageW, MSG, TranslateMessage,
+    };
+
+    std::thread::spawn(move || {
+        let menu = Menu::new();
+        let toggle = MenuItem::with_id("toggle", "Toggle Fletch", true, None);
+        let clip = MenuItem::with_id("clipboard", "Clipboard History", true, None);
+        let settings = MenuItem::with_id("settings", "Settings", true, None);
+        let reload = MenuItem::with_id("reload", "Reload Index", true, None);
+        let quit = MenuItem::with_id("quit", "Quit", true, None);
+
+        let _ = menu.append(&toggle);
+        let _ = menu.append(&clip);
+        let _ = menu.append(&settings);
+        let _ = menu.append(&reload);
+        let _ = menu.append(&PredefinedMenuItem::separator());
+        let _ = menu.append(&quit);
+
+        let icon =
+            crate::icons::app_logo_rgba(32).and_then(|rgba| Icon::from_rgba(rgba, 32, 32).ok());
+
+        let mut builder = TrayIconBuilder::new()
+            .with_tooltip("Fletch")
+            .with_menu(Box::new(menu));
+        if let Some(icon) = icon {
+            builder = builder.with_icon(icon);
+        }
+        let Ok(_tray) = builder.build() else {
+            return;
+        };
+
+        let tx_menu = tx.clone();
+        MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
+            let mapped = match ev.id().0.as_str() {
+                "toggle" => Some(TrayEvent::Toggle),
+                "clipboard" => Some(TrayEvent::OpenClipboard),
+                "settings" => Some(TrayEvent::OpenSettings),
+                "reload" => Some(TrayEvent::ReloadIndex),
+                "quit" => Some(TrayEvent::Quit),
+                _ => None,
+            };
+            if let Some(e) = mapped {
+                let _ = tx_menu.send(e);
+            }
+        }));
+
+        TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = ev
+            {
+                let _ = tx.send(TrayEvent::Toggle);
+            }
+        }));
+
+        let mut msg: MSG = unsafe { core::mem::zeroed() };
+        unsafe {
+            while GetMessageW(&mut msg, core::ptr::null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    });
+}
+
+#[cfg(all(not(target_os = "linux"), not(target_os = "windows")))]
+pub fn start(_tx: UnboundedSender<TrayEvent>) {}

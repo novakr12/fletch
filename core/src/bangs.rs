@@ -1,0 +1,247 @@
+use crate::config::WebBang;
+use std::io;
+use std::process::{Command, Stdio};
+use url::{Url, form_urlencoded};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BangMatch {
+    pub trigger: String,
+    pub name: String,
+    pub query: String,
+    pub url: String,
+}
+
+const BUILTIN_BANGS: &[(&str, &str, &str)] = &[
+    ("!g", "Google", "https://www.google.com/search?q={query}"),
+    ("!ddg", "DuckDuckGo", "https://duckduckgo.com/?q={query}"),
+    (
+        "!yt",
+        "YouTube",
+        "https://www.youtube.com/results?search_query={query}",
+    ),
+    ("!gh", "GitHub", "https://github.com/search?q={query}"),
+    (
+        "!w",
+        "Wikipedia",
+        "https://en.wikipedia.org/w/index.php?search={query}",
+    ),
+    (
+        "!rs",
+        "docs.rs",
+        "https://docs.rs/releases/search?query={query}",
+    ),
+    ("!crates", "crates.io", "https://crates.io/search?q={query}"),
+    (
+        "!mdn",
+        "MDN Web Docs",
+        "https://developer.mozilla.org/en-US/search?q={query}",
+    ),
+    (
+        "!arch",
+        "Arch Wiki",
+        "https://wiki.archlinux.org/index.php?search={query}",
+    ),
+    ("!npm", "npm", "https://www.npmjs.com/search?q={query}"),
+    (
+        "!maps",
+        "OpenStreetMap",
+        "https://www.openstreetmap.org/search?query={query}",
+    ),
+    (
+        "!reddit",
+        "Reddit",
+        "https://www.reddit.com/search/?q={query}",
+    ),
+];
+
+pub fn builtin_bangs() -> Vec<WebBang> {
+    BUILTIN_BANGS
+        .iter()
+        .map(|(trigger, name, url_template)| WebBang {
+            trigger: (*trigger).to_string(),
+            name: (*name).to_string(),
+            url_template: (*url_template).to_string(),
+        })
+        .collect()
+}
+
+fn encode_query(query: &str) -> String {
+    form_urlencoded::byte_serialize(query.as_bytes()).collect()
+}
+
+fn origin_url(template: &str) -> String {
+    let sample = template.replace("{query}", "");
+    if let Ok(parsed) = Url::parse(&sample)
+        && let Some(host) = parsed.host_str()
+    {
+        return format!("{}://{host}/", parsed.scheme());
+    }
+    sample
+}
+
+/// Match a bang query such as `!g rust iced`. Custom bangs override built-ins.
+pub fn match_bang(input: &str, custom_bangs: &[WebBang]) -> Option<BangMatch> {
+    let trimmed = input.trim();
+    if !trimmed.starts_with('!') {
+        return None;
+    }
+
+    let (trigger, query) = match trimmed.split_once(char::is_whitespace) {
+        Some((t, q)) => (t, q.trim()),
+        None => (trimmed, ""),
+    };
+
+    let matched = custom_bangs
+        .iter()
+        .find(|b| b.trigger.eq_ignore_ascii_case(trigger))
+        .cloned()
+        .or_else(|| {
+            BUILTIN_BANGS
+                .iter()
+                .find(|(t, _, _)| t.eq_ignore_ascii_case(trigger))
+                .map(|(t, name, template)| WebBang {
+                    trigger: (*t).to_string(),
+                    name: (*name).to_string(),
+                    url_template: (*template).to_string(),
+                })
+        })?;
+
+    let url = if query.is_empty() {
+        origin_url(&matched.url_template)
+    } else {
+        matched
+            .url_template
+            .replace("{query}", &encode_query(query))
+    };
+
+    Some(BangMatch {
+        trigger: matched.trigger,
+        name: matched.name,
+        query: query.to_string(),
+        url,
+    })
+}
+
+/// Detect whether `input` is a direct `http://`/`https://` URL or bare domain.
+pub fn match_direct_url(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
+        return None;
+    }
+
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let parsed = Url::parse(trimmed).ok()?;
+        return matches!(parsed.scheme(), "http" | "https").then(|| parsed.to_string());
+    }
+
+    let host_part = trimmed.split('/').next()?;
+    let host_no_port = host_part.split(':').next()?;
+    if !host_no_port.contains('.') || host_no_port.starts_with('.') || host_no_port.ends_with('.') {
+        return None;
+    }
+    let tld = host_no_port.rsplit('.').next()?;
+    if tld.len() < 2 || !tld.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    if !host_no_port
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return None;
+    }
+
+    let candidate = format!("https://{trimmed}");
+    let parsed = Url::parse(&candidate).ok()?;
+    Some(parsed.to_string())
+}
+
+/// Open an `http://` or `https://` URL in the user's default browser.
+pub fn open_url(raw: &str) -> io::Result<()> {
+    let parsed = Url::parse(raw)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "only http:// and https:// URLs are allowed",
+        ));
+    }
+    let safe_url = parsed.to_string();
+
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("cmd")
+            .args(["/C", "start", "", &safe_url])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        return Ok(());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(&safe_url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        return Ok(());
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(&safe_url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_bangs_count_and_matching() {
+        assert_eq!(builtin_bangs().len(), 12);
+        let m = match_bang("!g rust iced 0.14", &[]).expect("google bang");
+        assert_eq!(m.name, "Google");
+        assert_eq!(m.url, "https://www.google.com/search?q=rust+iced+0.14");
+
+        let bare = match_bang("!gh", &[]).expect("bare gh");
+        assert_eq!(bare.url, "https://github.com/");
+    }
+
+    #[test]
+    fn custom_bang_overrides_builtin() {
+        let custom = vec![WebBang {
+            trigger: "!g".to_string(),
+            name: "Custom Search".to_string(),
+            url_template: "https://search.local/?q={query}".to_string(),
+        }];
+        let m = match_bang("!G hello world", &custom).expect("override");
+        assert_eq!(m.name, "Custom Search");
+        assert_eq!(m.url, "https://search.local/?q=hello+world");
+    }
+
+    #[test]
+    fn direct_url_detection_and_scheme_guard() {
+        assert_eq!(
+            match_direct_url("rust-lang.org"),
+            Some("https://rust-lang.org/".to_string())
+        );
+        assert_eq!(
+            match_direct_url("https://github.com/iced-rs/iced"),
+            Some("https://github.com/iced-rs/iced".to_string())
+        );
+        assert!(match_direct_url("notes.md").is_some());
+        assert!(match_direct_url("file:///etc/passwd").is_none());
+        assert!(match_direct_url("not a url").is_none());
+        assert!(open_url("file:///etc/passwd").is_err());
+        assert!(open_url("javascript:alert(1)").is_err());
+    }
+}

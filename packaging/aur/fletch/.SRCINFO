@@ -1,0 +1,20 @@
+pkgbase = fletch
+	pkgdesc = Fast command palette, app launcher, clipboard hub, and script runner
+	pkgver = 0.1.0
+	pkgrel = 1
+	url = https://github.com/novakr12/fletch
+	arch = x86_64
+	arch = aarch64
+	license = AGPL-3.0-or-later
+	depends = glibc
+	depends = gcc-libs
+	depends = hicolor-icon-theme
+	makedepends = cargo
+	optdepends = wl-clipboard: Wayland clipboard integration
+	optdepends = xclip: X11 clipboard integration
+	optdepends = xdg-utils: open files and URLs
+	options = !lto
+	source = fletch-0.1.0.tar.gz::https://github.com/novakr12/fletch/archive/refs/tags/v0.1.0.tar.gz
+	sha256sums = SKIP
+
+pkgname = fletch

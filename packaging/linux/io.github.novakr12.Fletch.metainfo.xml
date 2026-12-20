@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.novakr12.Fletch</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>AGPL-3.0-or-later</project_license>
+  <name>Fletch</name>
+  <summary>Fast command palette, launcher, clipboard hub, and script runner</summary>
+  <developer id="io.github.novakr12">
+    <name>novakr12</name>
+  </developer>
+  <description>
+    <p>
+      Fletch is a lightweight, local-first command palette built in Rust with iced
+      and tiny-skia. Launch apps, switch windows, search files, evaluate math and
+      unit conversions, manage clipboard history with image previews and pinning,
+      and run autonomous or interactive PTY scripts directly inside the palette.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.novakr12.Fletch.desktop</launchable>
+  <url type="homepage">https://github.com/novakr12/fletch</url>
+  <url type="bugtracker">https://github.com/novakr12/fletch/issues</url>
+  <categories>
+    <category>Utility</category>
+  </categories>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="0.1.0" date="2026-12-20">
+      <description>
+        <p>Initial release of Fletch.</p>
+      </description>
+    </release>
+  </releases>
+</component>

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Fletch
+Comment=Fast command palette, app launcher, clipboard hub, and script runner
+Exec=fletch --toggle
+Icon=io.github.novakr12.Fletch
+Terminal=false
+Categories=Utility;
+Keywords=launcher;command palette;clipboard;scripts;calculator;windows;
+StartupWMClass=io.github.novakr12.Fletch
