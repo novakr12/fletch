@@ -182,6 +182,7 @@ pub enum Message {
         result: Result<(), String>,
     },
     CopyScriptOutput,
+    #[cfg(not(target_os = "windows"))]
     CopyCommand(String, String),
     StartRecordKeybind(KeybindTarget),
     ResetKeybinds,
@@ -1382,6 +1383,7 @@ impl App {
                 let label = format!("Copied {} output", run.title);
                 self.copy_and_toast(output, label, false)
             }
+            #[cfg(not(target_os = "windows"))]
             Message::CopyCommand(cmd, label) => self.copy_and_toast(cmd, label, false),
             Message::StartRecordKeybind(target) => {
                 if self.recording_keybind == Some(target) {

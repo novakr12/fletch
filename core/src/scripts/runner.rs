@@ -573,7 +573,9 @@ async fn read_capped_drain<R: tokio::io::AsyncRead + Unpin>(mut reader: R, limit
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::scripts::{apply_terminal_output, discover_scripts_in};
+    #[cfg(unix)]
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]

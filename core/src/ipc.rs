@@ -206,16 +206,15 @@ pub async fn serve(port_file: PathBuf, tx: UnboundedSender<IpcCommand>) -> io::R
     use std::sync::Arc;
     use tokio::net::TcpListener;
 
-    if port_file.exists() {
-        if send_command_to_port(&port_file, IpcCommand::Ping)
+    if port_file.exists()
+        && send_command_to_port(&port_file, IpcCommand::Ping)
             .await
             .is_ok()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::AddrInUse,
-                "another fletch instance is already running",
-            ));
-        }
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "another fletch instance is already running",
+        ));
     }
 
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;

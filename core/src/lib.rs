@@ -14,6 +14,7 @@ pub mod windows;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
+#[cfg(not(target_os = "windows"))]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -90,11 +91,11 @@ pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
-        use windows::Win32::Storage::FileSystem::{
+        use ::windows::Win32::Storage::FileSystem::{
             MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
         };
-        use windows::core::PCWSTR;
+        use ::windows::core::PCWSTR;
+        use std::os::windows::ffi::OsStrExt;
 
         let src: Vec<u16> = tmp_path
             .as_os_str()
@@ -132,6 +133,7 @@ pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// Spawn a command detached from Fletch with null stdio and reap it in a
 /// lightweight background thread on Unix so it never turns into a zombie.
+#[cfg(not(target_os = "windows"))]
 pub(crate) fn spawn_detached(mut cmd: Command) -> io::Result<()> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -203,10 +205,10 @@ fn reap_child(child: std::process::Child) {
 /// Open a URL, file, directory, or shortcut on Windows without going through `cmd.exe`.
 #[cfg(target_os = "windows")]
 pub(crate) fn shell_execute_open(target: &std::ffi::OsStr) -> io::Result<()> {
+    use ::windows::Win32::UI::Shell::ShellExecuteW;
+    use ::windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use ::windows::core::PCWSTR;
     use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    use windows::core::PCWSTR;
 
     let wide: Vec<u16> = target.encode_wide().chain(std::iter::once(0)).collect();
     let res = unsafe {
