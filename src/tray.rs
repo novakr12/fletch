@@ -106,19 +106,25 @@ pub fn start(tx: UnboundedSender<TrayEvent>) {
 
     tokio::spawn(async move {
         let tray = FletchTray { tx, icons };
-        let _ = tray.spawn().await;
+        let _ = tray.assume_sni_available(true).spawn().await;
     });
 }
 
 #[cfg(target_os = "windows")]
+static TRAY_THREAD_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(target_os = "windows")]
 pub fn start(tx: UnboundedSender<TrayEvent>) {
     use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+    use std::sync::atomic::Ordering;
     use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, GetMessageW, MSG, TranslateMessage,
     };
 
     std::thread::spawn(move || {
+        TRAY_THREAD_ID.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
         let menu = Menu::new();
         let toggle = MenuItem::with_id("toggle", "Toggle Fletch", true, None);
         let clip = MenuItem::with_id("clipboard", "Clipboard History", true, None);
@@ -184,3 +190,19 @@ pub fn start(tx: UnboundedSender<TrayEvent>) {
 
 #[cfg(all(not(target_os = "linux"), not(target_os = "windows")))]
 pub fn start(_tx: UnboundedSender<TrayEvent>) {}
+
+#[cfg(target_os = "windows")]
+pub fn shutdown() {
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+
+    let tid = TRAY_THREAD_ID.swap(0, Ordering::AcqRel);
+    if tid != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_QUIT, 0, 0);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn shutdown() {}

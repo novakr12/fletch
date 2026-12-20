@@ -118,7 +118,13 @@ impl Config {
         let Ok(raw) = fs::read_to_string(path) else {
             return Self::default();
         };
-        serde_json::from_str(&raw).unwrap_or_default()
+        match serde_json::from_str(&raw) {
+            Ok(cfg) => cfg,
+            Err(_) => {
+                crate::backup_corrupt_file(path);
+                Self::default()
+            }
+        }
     }
 
     pub fn save(&self) -> io::Result<()> {

@@ -1,0 +1,363 @@
+use super::rule;
+use crate::app::{App, Message, ScriptRunState};
+use crate::theme::{self, Palette};
+use fletch_core::scripts::ScriptMode;
+use iced::font::{self, Font};
+use iced::widget::{button, column, container, row, scrollable, space, text, text_input};
+use iced::{Alignment, Element, Fill, Padding};
+use std::path::Path;
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn view_add_script_body<'a>(
+    app: &'a App,
+    palette: Palette,
+    editing_path: Option<&'a Path>,
+    title: &'a str,
+    description: &'a str,
+    command: &'a str,
+    is_multiline: bool,
+    mode: ScriptMode,
+    timeout_secs: u64,
+    needs_arg: bool,
+) -> Element<'a, Message> {
+    let title_row = column![
+        text("Title").size(12).color(palette.muted),
+        text_input("e.g. System Update", title)
+            .id(app.add_script_title_id.clone())
+            .on_input(Message::AddScriptTitleChanged)
+            .size(13)
+            .padding([8, 10])
+            .style(theme::form_input(palette)),
+    ]
+    .spacing(5);
+
+    let cmd_row: Element<'a, Message> = if is_multiline {
+        let line_count = command.lines().count();
+        container(
+            text(format!(
+                "Multi-line script ({line_count} lines) — saving here updates metadata and keeps your script body intact. Click Open File to edit the code."
+            ))
+            .size(12)
+            .color(palette.muted),
+        )
+        .padding(10)
+        .width(Fill)
+        .style(theme::preview_panel(palette))
+        .into()
+    } else {
+        column![
+            text("Command or Script Path").size(12).color(palette.muted),
+            text_input("/path/to/script.sh or topgrade", command)
+                .on_input(Message::AddScriptCommandChanged)
+                .on_submit(Message::SaveNewScript)
+                .size(13)
+                .padding([8, 10])
+                .style(theme::form_input(palette)),
+        ]
+        .spacing(5)
+        .into()
+    };
+
+    let desc_row = column![
+        text("Description (optional)").size(12).color(palette.muted),
+        text_input("Short note shown under the title", description)
+            .on_input(Message::AddScriptDescChanged)
+            .size(13)
+            .padding([8, 10])
+            .style(theme::form_input(palette)),
+    ]
+    .spacing(5);
+
+    let mode_help = match mode {
+        ScriptMode::Interactive => {
+            "Runs inside Fletch with a live PTY so you can type y/n replies or sudo passwords."
+        }
+        ScriptMode::Silent => "Runs quietly in the background and shows a toast when finished.",
+        _ => "Runs automatically and streams live output in the box below.",
+    };
+
+    let mode_row = column![
+        row![
+            text("Execution").size(12).color(palette.muted).width(78),
+            button(text("Autonomous").size(12))
+                .padding([5, 11])
+                .style(theme::pill_button(
+                    palette,
+                    matches!(mode, ScriptMode::Full | ScriptMode::Compact)
+                ))
+                .on_press(Message::AddScriptModeChanged(ScriptMode::Full)),
+            button(text("Interactive").size(12))
+                .padding([5, 11])
+                .style(theme::pill_button(palette, mode == ScriptMode::Interactive))
+                .on_press(Message::AddScriptModeChanged(ScriptMode::Interactive)),
+            button(text("Silent").size(12))
+                .padding([5, 11])
+                .style(theme::pill_button(palette, mode == ScriptMode::Silent))
+                .on_press(Message::AddScriptModeChanged(ScriptMode::Silent)),
+            space().width(Fill),
+            button(
+                text(if needs_arg {
+                    "Takes arg: Yes"
+                } else {
+                    "Takes arg: No"
+                })
+                .size(12),
+            )
+            .padding([5, 10])
+            .style(theme::pill_button(palette, needs_arg))
+            .on_press(Message::AddScriptToggleArg),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
+        text(mode_help).size(11).color(palette.muted),
+    ]
+    .spacing(4);
+
+    let mut timeout_row = row![
+        text("Timeout").size(12).color(palette.muted).width(78),
+        button(text("30s").size(12))
+            .padding([5, 11])
+            .style(theme::pill_button(palette, timeout_secs == 30))
+            .on_press(Message::AddScriptTimeoutChanged(30)),
+        button(text("2m").size(12))
+            .padding([5, 11])
+            .style(theme::pill_button(palette, timeout_secs == 120))
+            .on_press(Message::AddScriptTimeoutChanged(120)),
+        button(text("5m").size(12))
+            .padding([5, 11])
+            .style(theme::pill_button(palette, timeout_secs == 300))
+            .on_press(Message::AddScriptTimeoutChanged(300)),
+        button(text("10m").size(12))
+            .padding([5, 11])
+            .style(theme::pill_button(palette, timeout_secs == 600))
+            .on_press(Message::AddScriptTimeoutChanged(600)),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+
+    if ![30, 120, 300, 600].contains(&timeout_secs) {
+        timeout_row = timeout_row.push(
+            container(
+                text(format!("{timeout_secs}s"))
+                    .size(11)
+                    .color(palette.muted),
+            )
+            .padding([3, 8])
+            .style(theme::badge_chip(palette)),
+        );
+    }
+
+    let mut actions = row![
+        button(
+            text(if editing_path.is_some() {
+                "Save Changes"
+            } else {
+                "Save Script"
+            })
+            .size(13),
+        )
+        .padding([8, 16])
+        .style(theme::accent_button(palette))
+        .on_press(Message::SaveNewScript),
+        button(text("Cancel").size(13))
+            .padding([8, 16])
+            .style(theme::subtle_button(palette))
+            .on_press(Message::Back),
+        space().width(Fill),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    if let Some(path) = editing_path {
+        actions = actions.push(
+            button(text("Open File").size(12))
+                .padding([6, 12])
+                .style(theme::subtle_button(palette))
+                .on_press(Message::OpenScriptFile(path.to_path_buf())),
+        );
+    }
+
+    actions = actions.push(
+        button(text("Open Folder").size(12))
+            .padding([6, 12])
+            .style(theme::subtle_button(palette))
+            .on_press(Message::OpenScriptsFolder),
+    );
+
+    scrollable(
+        column![title_row, cmd_row, desc_row, mode_row, timeout_row, actions]
+            .spacing(12)
+            .padding(20),
+    )
+    .height(Fill)
+    .width(Fill)
+    .style(theme::subtle_scrollable(palette))
+    .into()
+}
+
+pub(super) fn view_script_arg_body<'a>(
+    palette: Palette,
+    title: &'a str,
+    description: &'a str,
+    _input: &'a str,
+) -> Element<'a, Message> {
+    container(
+        column![
+            text(title).size(18).color(palette.text),
+            text(if description.is_empty() {
+                "Type an argument above and press Enter to run this script."
+            } else {
+                description
+            })
+            .size(13)
+            .color(palette.muted),
+            row![
+                button(text("Run Script").size(13))
+                    .padding([8, 16])
+                    .style(theme::accent_button(palette))
+                    .on_press(Message::ScriptArgSubmit),
+                button(text("Cancel").size(13))
+                    .padding([8, 16])
+                    .style(theme::subtle_button(palette))
+                    .on_press(Message::Back),
+            ]
+            .spacing(8),
+        ]
+        .spacing(14),
+    )
+    .padding(24)
+    .height(Fill)
+    .width(Fill)
+    .into()
+}
+
+pub(super) fn view_script_run_drawer<'a>(
+    app: &'a App,
+    palette: Palette,
+    run: &'a ScriptRunState,
+) -> Element<'a, Message> {
+    let (status_label, status_color) = if run.running {
+        ("Running…", palette.accent)
+    } else if run.success == Some(true) {
+        ("Done", palette.success)
+    } else {
+        ("Failed", palette.danger)
+    };
+
+    let status_pill = container(text(status_label).size(10).color(status_color))
+        .padding([2, 7])
+        .style(theme::badge_chip(palette));
+
+    let mut header = row![
+        status_pill,
+        text(&run.title)
+            .size(12)
+            .font(Font {
+                weight: font::Weight::Semibold,
+                ..Font::DEFAULT
+            })
+            .color(palette.text)
+            .width(Fill),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    if run.running {
+        header = header.push(
+            button(text("Stop").size(11))
+                .padding([3, 9])
+                .style(theme::danger_button(palette))
+                .on_press(Message::StopRunningScript),
+        );
+    }
+
+    header = header.push(
+        button(text("Copy").size(11))
+            .padding([3, 9])
+            .style(theme::subtle_button(palette))
+            .on_press(Message::CopyScriptOutput),
+    );
+    header = header.push(
+        button(text("✕").size(11))
+            .padding([3, 8])
+            .style(theme::subtle_button(palette))
+            .on_press(Message::CloseScriptRun),
+    );
+
+    let term_empty = run.terminal.is_empty();
+    let display_text: &str = if term_empty {
+        if let Some(err) = &run.error {
+            err.as_str()
+        } else if run.running {
+            "Starting script…"
+        } else {
+            "(no output)"
+        }
+    } else {
+        run.rendered_output.as_str()
+    };
+
+    let log_scroll = scrollable(
+        container(text(display_text).size(11.5).font(Font::MONOSPACE).color(
+            if run.error.is_some() && term_empty {
+                palette.danger
+            } else {
+                palette.text
+            },
+        ))
+        .padding([8, 10])
+        .width(Fill),
+    )
+    .id(app.script_log_scroll_id.clone())
+    .height(Fill)
+    .width(Fill)
+    .style(theme::subtle_scrollable(palette));
+
+    let mut drawer_col = column![
+        container(header).padding(Padding::from([6, 10])),
+        rule(palette),
+        log_scroll,
+    ]
+    .height(Fill)
+    .width(Fill);
+
+    let show_input = run.interactive && run.running;
+    if show_input {
+        let placeholder = if run.mask_input {
+            "Enter password…"
+        } else {
+            "Type input and press Enter (or Enter to continue)…"
+        };
+        let input_row = row![
+            text_input(placeholder, &run.input)
+                .id(app.script_stdin_id.clone())
+                .secure(run.mask_input)
+                .on_input(Message::ScriptStdinChanged)
+                .on_submit(Message::ScriptStdinSubmit)
+                .size(12)
+                .padding([6, 9])
+                .style(theme::form_input(palette))
+                .width(Fill),
+            button(text(if run.mask_input { "Show" } else { "Hide" }).size(11))
+                .padding([5, 9])
+                .style(theme::subtle_button(palette))
+                .on_press(Message::ScriptStdinToggleMask),
+            button(text("Send").size(11))
+                .padding([5, 11])
+                .style(theme::accent_button(palette))
+                .on_press(Message::ScriptStdinSubmit),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        drawer_col = drawer_col
+            .push(rule(palette))
+            .push(container(input_row).padding(Padding::from([6, 8])));
+    }
+
+    container(drawer_col)
+        .height(if show_input { 220 } else { 176 })
+        .width(Fill)
+        .style(theme::preview_panel(palette))
+        .into()
+}

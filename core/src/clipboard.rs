@@ -2,12 +2,16 @@ use crate::config::data_dir;
 use crate::{now_unix_secs, write_file_atomic};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "windows"))]
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 
-const MAX_IMAGE_PNG_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_IMAGE_PNG_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_IMAGE_DIM: u32 = 8192;
+pub const MAX_IMAGE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_PREVIEW_CHARS: usize = 120;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +39,15 @@ pub struct ClipboardHistory {
     pub items: Vec<ClipboardItem>,
 }
 
+/// Outcome of polling the OS clipboard off the UI thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolledClipboard {
+    Unchanged,
+    Text(String),
+    ImageDuplicate(String),
+    ImageNew(ClipboardItem),
+}
+
 pub fn clipboard_history_path() -> PathBuf {
     data_dir().join("clipboard.json")
 }
@@ -45,6 +58,10 @@ pub fn clipboard_images_dir() -> PathBuf {
 
 pub fn text_id(text: &str) -> String {
     format!("txt:{:016x}", fnv1a_64(text.as_bytes()))
+}
+
+fn image_id_from_hash(hash: u64, width: u32, height: u32) -> String {
+    format!("img:{width}x{height}:{hash:016x}")
 }
 
 pub fn image_id(rgba: &[u8]) -> String {
@@ -62,13 +79,63 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
-fn make_preview(text: &str) -> String {
-    let single_line: String = text.split_whitespace().collect::<Vec<&str>>().join(" ");
-    if single_line.chars().count() <= MAX_PREVIEW_CHARS {
-        return single_line;
+fn fnv1a_64_mix_dims(bytes: &[u8], width: u32, height: u32) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0100_0000_01b3;
+    let mut hash = OFFSET_BASIS;
+    for b in width.to_le_bytes().into_iter().chain(height.to_le_bytes()) {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(PRIME);
     }
-    let truncated: String = single_line.chars().take(MAX_PREVIEW_CHARS - 1).collect();
-    format!("{truncated}…")
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
+fn make_preview(text: &str) -> String {
+    let mut out = String::with_capacity(MAX_PREVIEW_CHARS);
+    let mut count = 0usize;
+    for word in text.split_whitespace() {
+        if count > 0 {
+            if count + 1 >= MAX_PREVIEW_CHARS {
+                out.push('…');
+                return out;
+            }
+            out.push(' ');
+            count += 1;
+        }
+        for ch in word.chars() {
+            if count + 1 >= MAX_PREVIEW_CHARS {
+                out.push('…');
+                return out;
+            }
+            out.push(ch);
+            count += 1;
+        }
+    }
+    out
+}
+
+/// Build safe decoder limits for untrusted clipboard PNGs.
+pub fn safe_image_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_IMAGE_ALLOC_BYTES);
+    limits
+}
+
+/// Decode a PNG buffer with strict dimension and memory caps.
+pub fn decode_png_limited(bytes: &[u8]) -> Option<image::DynamicImage> {
+    if bytes.is_empty() || bytes.len() > MAX_IMAGE_PNG_BYTES {
+        return None;
+    }
+    let mut reader =
+        image::ImageReader::with_format(io::Cursor::new(bytes), image::ImageFormat::Png);
+    reader.limits(safe_image_limits());
+    reader.decode().ok()
 }
 
 impl ClipboardHistory {
@@ -80,7 +147,13 @@ impl ClipboardHistory {
         let Ok(raw) = fs::read_to_string(path) else {
             return Self::default();
         };
-        let mut history: Self = serde_json::from_str(&raw).unwrap_or_default();
+        let mut history: Self = match serde_json::from_str(&raw) {
+            Ok(h) => h,
+            Err(_) => {
+                crate::backup_corrupt_file(path);
+                Self::default()
+            }
+        };
         history.normalize_order();
         history
     }
@@ -94,27 +167,20 @@ impl ClipboardHistory {
         write_file_atomic(path, &json)
     }
 
-    /// Push a text item, deduplicating by FNV-1a hash while keeping pinned items at the top.
+    /// Push a text item (capped at `MAX_CLIPBOARD_TEXT_BYTES`), deduplicating by
+    /// FNV-1a hash while keeping pinned items at the top.
     pub fn push_text(&mut self, text: String, max_items: usize) -> bool {
-        if text.trim().is_empty() {
+        if text.trim().is_empty() || text.len() > MAX_CLIPBOARD_TEXT_BYTES {
             return false;
         }
         let id = text_id(&text);
         let now = now_unix_secs();
 
-        if let Some(pos) = self.items.iter().position(|item| item.id == id) {
-            let dest = if self.items[pos].pinned {
-                0
-            } else {
-                self.pinned_count()
-            };
-            if pos == dest {
-                return false;
-            }
-            let mut existing = self.items.remove(pos);
-            existing.created_at = now;
-            self.items.insert(dest, existing);
+        if self.bump_existing(&id, now) {
             return true;
+        }
+        if self.items.iter().any(|item| item.id == id) {
+            return false;
         }
 
         let item = ClipboardItem {
@@ -131,6 +197,59 @@ impl ClipboardHistory {
         let dest = self.pinned_count();
         self.items.insert(dest, item);
         self.trim_to(max_items);
+        true
+    }
+
+    /// Insert an already-prepared `ClipboardItem` (e.g. encoded on a background thread).
+    pub fn push_prepared_item(&mut self, item: ClipboardItem, max_items: usize) -> bool {
+        if self.bump_existing(&item.id, item.created_at) {
+            delete_image_file(&item);
+            return true;
+        }
+        if self.items.iter().any(|existing| existing.id == item.id) {
+            delete_image_file(&item);
+            return false;
+        }
+        let dest = self.pinned_count();
+        self.items.insert(dest, item);
+        self.trim_to(max_items);
+        true
+    }
+
+    /// Move an existing item with `id` to the top of its pinned/unpinned section.
+    /// Returns `Some(true)` if moved, `Some(false)` if already at the top, `None` if missing.
+    pub fn bump_id(&mut self, id: &str) -> Option<bool> {
+        let now = now_unix_secs();
+        let pos = self.items.iter().position(|item| item.id == id)?;
+        let dest = if self.items[pos].pinned {
+            0
+        } else {
+            self.pinned_count()
+        };
+        if pos == dest {
+            return Some(false);
+        }
+        let mut existing = self.items.remove(pos);
+        existing.created_at = now;
+        self.items.insert(dest, existing);
+        Some(true)
+    }
+
+    fn bump_existing(&mut self, id: &str, now: u64) -> bool {
+        let Some(pos) = self.items.iter().position(|item| item.id == id) else {
+            return false;
+        };
+        let dest = if self.items[pos].pinned {
+            0
+        } else {
+            self.pinned_count()
+        };
+        if pos == dest {
+            return false;
+        }
+        let mut existing = self.items.remove(pos);
+        existing.created_at = now;
+        self.items.insert(dest, existing);
         true
     }
 
@@ -154,59 +273,27 @@ impl ClipboardHistory {
             ));
         }
 
-        let hash = format!("{:016x}", fnv1a_64(&rgba[..expected_len]));
-        let id = image_id(&rgba[..expected_len]);
+        let hash_val = fnv1a_64_mix_dims(&rgba[..expected_len], width, height);
+        let id = image_id_from_hash(hash_val, width, height);
         let now = now_unix_secs();
 
-        if let Some(pos) = self.items.iter().position(|item| item.id == id) {
-            let dest = if self.items[pos].pinned {
-                0
-            } else {
-                self.pinned_count()
-            };
-            if pos == dest {
-                return Ok(false);
-            }
-            let mut existing = self.items.remove(pos);
-            existing.created_at = now;
-            self.items.insert(dest, existing);
+        if self.bump_existing(&id, now) {
             return Ok(true);
         }
-
-        let mut png_bytes = Vec::new();
-        {
-            use image::ImageEncoder;
-            let encoder = image::codecs::png::PngEncoder::new(&mut png_bytes);
-            encoder
-                .write_image(
-                    &rgba[..expected_len],
-                    width,
-                    height,
-                    image::ExtendedColorType::Rgba8,
-                )
-                .map_err(io::Error::other)?;
-        }
-        if png_bytes.len() > MAX_IMAGE_PNG_BYTES {
+        if self.items.iter().any(|item| item.id == id) {
             return Ok(false);
         }
 
-        fs::create_dir_all(images_dir)?;
-        let image_path = images_dir.join(format!("{hash}.png"));
-        write_file_atomic(&image_path, &png_bytes)?;
-
-        let item = ClipboardItem {
-            id,
-            kind: ClipboardKind::Image,
-            content: image_path.to_string_lossy().into_owned(),
-            preview: format!(
-                "Image {width}×{height} ({} KB)",
-                png_bytes.len().div_ceil(1024)
-            ),
-            image_path: Some(image_path),
+        let Some(item) = encode_rgba_item(
+            &rgba[..expected_len],
             width,
             height,
-            pinned: false,
-            created_at: now,
+            hash_val,
+            id,
+            images_dir,
+        )?
+        else {
+            return Ok(false);
         };
         let dest = self.pinned_count();
         self.items.insert(dest, item);
@@ -290,6 +377,58 @@ impl ClipboardHistory {
     }
 }
 
+fn encode_rgba_item(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    hash_val: u64,
+    id: String,
+    images_dir: &Path,
+) -> io::Result<Option<ClipboardItem>> {
+    let mut png_bytes = Vec::new();
+    {
+        use image::ImageEncoder;
+        let encoder = image::codecs::png::PngEncoder::new(&mut png_bytes);
+        encoder
+            .write_image(rgba, width, height, image::ExtendedColorType::Rgba8)
+            .map_err(io::Error::other)?;
+    }
+    store_png_item(&png_bytes, width, height, hash_val, id, images_dir).map(Some)
+}
+
+fn store_png_item(
+    png_bytes: &[u8],
+    width: u32,
+    height: u32,
+    hash_val: u64,
+    id: String,
+    images_dir: &Path,
+) -> io::Result<ClipboardItem> {
+    if png_bytes.len() > MAX_IMAGE_PNG_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "clipboard image exceeds 16 MiB limit",
+        ));
+    }
+    fs::create_dir_all(images_dir)?;
+    let image_path = images_dir.join(format!("{hash_val:016x}.png"));
+    write_file_atomic(&image_path, png_bytes)?;
+    Ok(ClipboardItem {
+        id,
+        kind: ClipboardKind::Image,
+        content: image_path.to_string_lossy().into_owned(),
+        preview: format!(
+            "Image {width}×{height} ({} KB)",
+            png_bytes.len().div_ceil(1024)
+        ),
+        image_path: Some(image_path),
+        width,
+        height,
+        pinned: false,
+        created_at: now_unix_secs(),
+    })
+}
+
 fn delete_image_file(item: &ClipboardItem) {
     if let Some(path) = &item.image_path {
         let _ = fs::remove_file(path);
@@ -302,51 +441,161 @@ fn is_wayland() -> bool {
         || std::env::var("XDG_SESSION_TYPE").is_ok_and(|v| v.eq_ignore_ascii_case("wayland"))
 }
 
+#[cfg(target_os = "linux")]
+fn run_wl_paste_capped(args: &[&str], limit: usize) -> Option<Vec<u8>> {
+    let mut child = Command::new("wl-paste")
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut buf = Vec::new();
+    let read_res = if let Some(stdout) = child.stdout.take() {
+        stdout.take((limit as u64) + 1).read_to_end(&mut buf)
+    } else {
+        let _ = child.wait();
+        return None;
+    };
+    let status = child.wait().ok()?;
+    if !status.success() || read_res.is_err() || buf.is_empty() || buf.len() > limit {
+        return None;
+    }
+    Some(buf)
+}
+
+fn with_persistent_arboard<R>(f: impl FnOnce(&mut arboard::Clipboard) -> Option<R>) -> Option<R> {
+    static CB: OnceLock<Mutex<Option<arboard::Clipboard>>> = OnceLock::new();
+    let mutex = CB.get_or_init(|| Mutex::new(None));
+    let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        *guard = arboard::Clipboard::new().ok();
+    }
+    let cb = guard.as_mut()?;
+    f(cb)
+}
+
+/// Poll the OS clipboard completely off the UI thread.
+/// Hashes/deduplicates images and writes new PNG files directly to `images_dir`.
+pub fn poll_os_clipboard(
+    last_id: Option<&str>,
+    capture_images: bool,
+    images_dir: &Path,
+) -> PolledClipboard {
+    if let Some(text) = read_os_text() {
+        if text.trim().is_empty() || text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+            return PolledClipboard::Unchanged;
+        }
+        let id = text_id(&text);
+        if last_id == Some(id.as_str()) {
+            return PolledClipboard::Unchanged;
+        }
+        return PolledClipboard::Text(text);
+    }
+
+    if !capture_images {
+        return PolledClipboard::Unchanged;
+    }
+
+    // Fast path on Wayland: hash raw PNG bytes before decoding pixels.
+    #[cfg(target_os = "linux")]
+    if is_wayland() {
+        let Some(png_bytes) = run_wl_paste_capped(&["--type", "image/png"], MAX_IMAGE_PNG_BYTES)
+        else {
+            return PolledClipboard::Unchanged;
+        };
+        let hash = fnv1a_64(&png_bytes);
+        let fast_id = format!("png:{hash:016x}");
+        if last_id == Some(fast_id.as_str()) {
+            return PolledClipboard::Unchanged;
+        }
+        let Some(img) = decode_png_limited(&png_bytes) else {
+            return PolledClipboard::Unchanged;
+        };
+        let (w, h) = (img.width(), img.height());
+        if w == 0 || h == 0 {
+            return PolledClipboard::Unchanged;
+        }
+        let id = image_id_from_hash(hash, w, h);
+        if last_id == Some(id.as_str()) {
+            return PolledClipboard::Unchanged;
+        }
+        if images_dir.join(format!("{hash:016x}.png")).is_file() {
+            return PolledClipboard::ImageDuplicate(id);
+        }
+        return match store_png_item(&png_bytes, w, h, hash, id, images_dir) {
+            Ok(item) => PolledClipboard::ImageNew(item),
+            Err(_) => PolledClipboard::Unchanged,
+        };
+    }
+
+    let Some((rgba, w, h)) = read_os_image() else {
+        return PolledClipboard::Unchanged;
+    };
+    if w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM {
+        return PolledClipboard::Unchanged;
+    }
+    let expected = match (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|p| p.checked_mul(4))
+    {
+        Some(len) if rgba.len() >= len => len,
+        _ => return PolledClipboard::Unchanged,
+    };
+    let hash = fnv1a_64_mix_dims(&rgba[..expected], w, h);
+    let id = image_id_from_hash(hash, w, h);
+    if last_id == Some(id.as_str()) {
+        return PolledClipboard::Unchanged;
+    }
+    if images_dir.join(format!("{hash:016x}.png")).is_file() {
+        return PolledClipboard::ImageDuplicate(id);
+    }
+    match encode_rgba_item(&rgba[..expected], w, h, hash, id, images_dir) {
+        Ok(Some(item)) => PolledClipboard::ImageNew(item),
+        _ => PolledClipboard::Unchanged,
+    }
+}
+
 /// Read plain text from the OS clipboard (prefers `wl-paste` on Wayland, falls back to `arboard`).
 pub fn read_os_text() -> Option<String> {
     #[cfg(target_os = "linux")]
-    if is_wayland()
-        && let Ok(out) = Command::new("wl-paste")
-            .args(["--no-newline", "--type", "text"])
-            .stderr(Stdio::null())
-            .output()
-        && out.status.success()
-        && let Ok(text) = String::from_utf8(out.stdout)
-    {
+    if is_wayland() {
+        let out = run_wl_paste_capped(
+            &["--no-newline", "--type", "text"],
+            MAX_CLIPBOARD_TEXT_BYTES,
+        )?;
+        let text = String::from_utf8(out).ok()?;
         return (!text.is_empty()).then_some(text);
     }
 
-    let mut cb = arboard::Clipboard::new().ok()?;
-    let text = cb.get_text().ok()?;
-    (!text.is_empty()).then_some(text)
+    with_persistent_arboard(|cb| {
+        let text = cb.get_text().ok()?;
+        (!text.is_empty() && text.len() <= MAX_CLIPBOARD_TEXT_BYTES).then_some(text)
+    })
 }
 
 /// Read an RGBA image from the OS clipboard (returns `(rgba_bytes, width, height)`).
 pub fn read_os_image() -> Option<(Vec<u8>, u32, u32)> {
     #[cfg(target_os = "linux")]
-    if is_wayland()
-        && let Ok(out) = Command::new("wl-paste")
-            .args(["--type", "image/png"])
-            .stderr(Stdio::null())
-            .output()
-        && out.status.success()
-        && !out.stdout.is_empty()
-        && out.stdout.len() <= MAX_IMAGE_PNG_BYTES
-        && let Ok(img) = image::load_from_memory_with_format(&out.stdout, image::ImageFormat::Png)
-    {
+    if is_wayland() {
+        let out = run_wl_paste_capped(&["--type", "image/png"], MAX_IMAGE_PNG_BYTES)?;
+        let img = decode_png_limited(&out)?;
         let rgba = img.to_rgba8();
         let (w, h) = rgba.dimensions();
         return Some((rgba.into_raw(), w, h));
     }
 
-    let mut cb = arboard::Clipboard::new().ok()?;
-    let img = cb.get_image().ok()?;
-    let w = u32::try_from(img.width).ok()?;
-    let h = u32::try_from(img.height).ok()?;
-    Some((img.bytes.into_owned(), w, h))
+    with_persistent_arboard(|cb| {
+        let img = cb.get_image().ok()?;
+        let w = u32::try_from(img.width).ok()?;
+        let h = u32::try_from(img.height).ok()?;
+        if w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM {
+            return None;
+        }
+        Some((img.bytes.into_owned(), w, h))
+    })
 }
 
-/// Write plain text to the OS clipboard (prefers `wl-copy` on Wayland, falls back to `arboard`).
+/// Write plain text to the OS clipboard (prefers `wl-copy` on Wayland, falls back to persistent `arboard`).
 pub fn write_os_text(text: &str) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     if is_wayland()
@@ -357,22 +606,30 @@ pub fn write_os_text(text: &str) -> io::Result<()> {
             .spawn()
     {
         use io::Write;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(text.as_bytes())?;
-        }
-        let status = child.wait()?;
-        if status.success() {
+        let wrote = child
+            .stdin
+            .take()
+            .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
+        let status = child.wait();
+        if wrote && status.is_ok_and(|s| s.success()) {
             return Ok(());
         }
     }
 
-    let mut cb = arboard::Clipboard::new().map_err(io::Error::other)?;
-    cb.set_text(text.to_string()).map_err(io::Error::other)
+    let text_owned = text.to_string();
+    with_persistent_arboard(|cb| cb.set_text(text_owned).ok())
+        .ok_or_else(|| io::Error::other("failed to write text to clipboard"))
 }
 
 /// Write a PNG image file to the OS clipboard.
 pub fn write_os_image_path(path: &Path) -> io::Result<()> {
     let bytes = fs::read(path)?;
+    if bytes.len() > MAX_IMAGE_PNG_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "image exceeds 16 MiB limit",
+        ));
+    }
 
     #[cfg(target_os = "linux")]
     if is_wayland()
@@ -384,26 +641,29 @@ pub fn write_os_image_path(path: &Path) -> io::Result<()> {
             .spawn()
     {
         use io::Write;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(&bytes)?;
-        }
-        let status = child.wait()?;
-        if status.success() {
+        let wrote = child
+            .stdin
+            .take()
+            .is_some_and(|mut stdin| stdin.write_all(&bytes).is_ok());
+        let status = child.wait();
+        if wrote && status.is_ok_and(|s| s.success()) {
             return Ok(());
         }
     }
 
-    let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
-        .map_err(io::Error::other)?
+    let img = decode_png_limited(&bytes)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid or oversized PNG"))?
         .to_rgba8();
     let (w, h) = img.dimensions();
-    let mut cb = arboard::Clipboard::new().map_err(io::Error::other)?;
-    cb.set_image(arboard::ImageData {
-        width: w as usize,
-        height: h as usize,
-        bytes: std::borrow::Cow::Owned(img.into_raw()),
+    with_persistent_arboard(|cb| {
+        cb.set_image(arboard::ImageData {
+            width: w as usize,
+            height: h as usize,
+            bytes: std::borrow::Cow::Owned(img.into_raw()),
+        })
+        .ok()
     })
-    .map_err(io::Error::other)
+    .ok_or_else(|| io::Error::other("failed to write image to clipboard"))
 }
 
 #[cfg(test)]
@@ -427,15 +687,12 @@ mod tests {
         assert!(hist.toggle_pin(&first_id));
         assert!(hist.push_text("second".to_string(), 2));
         assert!(hist.push_text("third".to_string(), 2));
-        // "first" stays pinned at the top; "second" is evicted, leaving ["first", "third"].
         let contents: Vec<&str> = hist.items.iter().map(|i| i.content.as_str()).collect();
         assert_eq!(contents, vec!["first", "third"]);
 
-        // Re-pushing items already at the top of their section is a no-op.
         assert!(!hist.push_text("first".to_string(), 2));
         assert!(!hist.push_text("third".to_string(), 2));
 
-        // Adding another unpinned item with higher cap pushes an older unpinned repeat back to index 1.
         assert!(hist.push_text("fourth".to_string(), 3));
         let contents: Vec<&str> = hist.items.iter().map(|i| i.content.as_str()).collect();
         assert_eq!(contents, vec!["first", "fourth", "third"]);
@@ -450,30 +707,25 @@ mod tests {
         assert!(hist.push_text("one".to_string(), 10));
         assert!(hist.push_text("two".to_string(), 10));
         assert!(hist.push_text("three".to_string(), 10));
-        // Pinning "one" moves it to index 0.
         let one_id = text_id("one");
         assert!(hist.toggle_pin(&one_id));
         let contents: Vec<&str> = hist.items.iter().map(|i| i.content.as_str()).collect();
         assert_eq!(contents, vec!["one", "three", "two"]);
 
-        // New unpinned items land right below pinned items.
         assert!(hist.push_text("four".to_string(), 10));
         let contents: Vec<&str> = hist.items.iter().map(|i| i.content.as_str()).collect();
         assert_eq!(contents, vec!["one", "four", "three", "two"]);
 
-        // Pinning a second item puts it at the top of the pinned section.
         let two_id = text_id("two");
         assert!(hist.toggle_pin(&two_id));
         let contents: Vec<&str> = hist.items.iter().map(|i| i.content.as_str()).collect();
         assert_eq!(contents, vec!["two", "one", "four", "three"]);
 
-        // Unpinning moves it back below remaining pinned items.
         assert!(hist.toggle_pin(&two_id));
         let contents: Vec<&str> = hist.items.iter().map(|i| i.content.as_str()).collect();
         assert_eq!(contents[0], "one");
         assert!(hist.items[1..].iter().all(|i| !i.pinned));
 
-        // Loading an unsorted JSON file normalizes pinned entries to the top.
         let dir = temp_dir("normalize");
         fs::create_dir_all(&dir).expect("create dir");
         let path = dir.join("clipboard.json");
@@ -502,7 +754,6 @@ mod tests {
         let path = hist.items[0].image_path.clone().expect("image path");
         assert!(path.is_file());
 
-        // Deduplicates identical image buffer.
         assert!(
             !hist
                 .push_image_rgba(&rgba, 2, 2, &dir, 10)
@@ -513,5 +764,17 @@ mod tests {
         assert!(hist.items.is_empty());
         assert!(!path.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_oversized_text_and_streams_preview() {
+        let mut hist = ClipboardHistory::default();
+        let huge = "a".repeat(MAX_CLIPBOARD_TEXT_BYTES + 1);
+        assert!(!hist.push_text(huge, 10));
+
+        let long_ws = "hello   world\n\n".repeat(30);
+        let preview = make_preview(&long_ws);
+        assert!(preview.ends_with('…'));
+        assert!(preview.chars().count() <= MAX_PREVIEW_CHARS);
     }
 }

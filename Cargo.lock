@@ -850,7 +850,7 @@ dependencies = [
 
 [[package]]
 name = "fletch"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fletch-core",
  "iced",
@@ -865,7 +865,7 @@ dependencies = [
 
 [[package]]
 name = "fletch-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arboard",
  "dirs",
@@ -3451,6 +3451,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "977d0a4abdef933f424a99fe09f95576e089b90aebc6f016a3bc813762493e91"
 dependencies = [
  "data-url",
+ "flate2",
  "imagesize",
  "kurbo 0.13.2",
  "log",

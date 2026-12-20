@@ -136,7 +136,11 @@ fn main() -> iced::Result {
             }
         }
         CliAction::Run { start_hidden } => {
-            if !start_hidden && send_ipc(IpcCommand::Toggle) {
+            if start_hidden {
+                if send_ipc(IpcCommand::Ping) {
+                    return Ok(());
+                }
+            } else if send_ipc(IpcCommand::Toggle) {
                 return Ok(());
             }
             (

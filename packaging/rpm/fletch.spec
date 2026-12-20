@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           fletch
-Version:        0.1.0
+Version:        0.1.1
 Release:        1%{?dist}
 Summary:        Fast command palette, app launcher, clipboard hub, and script runner
 
@@ -75,5 +75,8 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Fletch.svg
 
 %changelog
+* Sun Dec 20 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.1-1
+- Stability, performance, memory usage, and security improvements across core and UI
+
 * Sun Dec 20 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.0-1
 - Initial release of Fletch

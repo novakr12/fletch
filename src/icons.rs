@@ -1,15 +1,21 @@
+use fletch_core::clipboard::safe_image_limits;
 use iced::widget::image;
 use iced::window;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 pub const APP_LOGO_SVG: &str = include_str!("../assets/fletch.svg");
 
 pub fn rasterize_svg(svg: &str, pixels: u32) -> Option<Vec<u8>> {
+    rasterize_svg_bytes(svg.as_bytes(), pixels)
+}
+
+pub fn rasterize_svg_bytes(svg: &[u8], pixels: u32) -> Option<Vec<u8>> {
     if pixels == 0 {
         return None;
     }
-    let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).ok()?;
+    let tree = resvg::usvg::Tree::from_data(svg, &resvg::usvg::Options::default()).ok()?;
     let mut pixmap = resvg::tiny_skia::Pixmap::new(pixels, pixels)?;
     let size = tree.size();
     if size.width() <= 0.0 || size.height() <= 0.0 {
@@ -21,22 +27,22 @@ pub fn rasterize_svg(svg: &str, pixels: u32) -> Option<Vec<u8>> {
     let transform = resvg::tiny_skia::Transform::from_scale(scale, scale).post_translate(tx, ty);
     resvg::render(&tree, transform, &mut pixmap.as_mut());
 
-    Some(
-        pixmap
-            .pixels()
-            .iter()
-            .flat_map(|px| {
-                let c = px.demultiply();
-                [c.red(), c.green(), c.blue(), c.alpha()]
-            })
-            .collect(),
-    )
+    let src = pixmap.pixels();
+    let mut rgba = Vec::with_capacity(src.len() * 4);
+    for px in src {
+        let c = px.demultiply();
+        rgba.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
+    }
+    Some(rgba)
 }
 
 pub fn app_window_icon() -> Option<window::Icon> {
-    let size = 64u32;
-    let rgba = rasterize_svg(APP_LOGO_SVG, size)?;
-    window::icon::from_rgba(rgba, size, size).ok()
+    const SIZE: u32 = 64;
+    static LOGO_RGBA: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    let rgba = LOGO_RGBA
+        .get_or_init(|| rasterize_svg(APP_LOGO_SVG, SIZE))
+        .clone()?;
+    window::icon::from_rgba(rgba, SIZE, SIZE).ok()
 }
 
 pub fn app_logo_rgba(size: u32) -> Option<Vec<u8>> {
@@ -54,8 +60,8 @@ pub fn load_icon_rgba(path: &Path, target_px: u32) -> Option<RgbaImage> {
         .unwrap_or_default();
 
     if ext == "svg" || ext == "svgz" {
-        let content = std::fs::read_to_string(path).ok()?;
-        let rgba = rasterize_svg(&content, target_px)?;
+        let bytes = std::fs::read(path).ok()?;
+        let rgba = rasterize_svg_bytes(&bytes, target_px)?;
         return Some((rgba, target_px, target_px));
     }
 
@@ -70,15 +76,35 @@ pub fn load_icon_rgba(path: &Path, target_px: u32) -> Option<RgbaImage> {
     Some((rgba.into_raw(), w, h))
 }
 
+/// Decode and downscale a clipboard PNG safely off the UI thread so full-size
+/// screenshots never bloat renderer RAM.
+pub fn load_clipboard_image_rgba(path: &Path, max_w: u32, max_h: u32) -> Option<RgbaImage> {
+    let mut reader = ::image::ImageReader::open(path).ok()?;
+    reader.limits(safe_image_limits());
+    let img = reader.decode().ok()?;
+    let resized = img.resize(max_w, max_h, ::image::imageops::FilterType::Triangle);
+    let rgba = resized.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Some((rgba.into_raw(), w, h))
+}
+
 #[derive(Default)]
 pub struct IconCache {
-    handles: HashMap<PathBuf, Option<image::Handle>>,
+    handles: HashMap<PathBuf, (Option<image::Handle>, u64)>,
     pending: HashSet<PathBuf>,
+    clock: u64,
 }
 
 impl IconCache {
     pub fn get(&self, path: &Path) -> Option<&image::Handle> {
-        self.handles.get(path).and_then(Option::as_ref)
+        self.handles.get(path).and_then(|(h, _)| h.as_ref())
+    }
+
+    pub fn touch(&mut self, path: &Path) {
+        if let Some((_, stamp)) = self.handles.get_mut(path) {
+            self.clock = self.clock.wrapping_add(1);
+            *stamp = self.clock;
+        }
     }
 
     pub fn needs_load(&self, path: &Path) -> bool {
@@ -91,12 +117,18 @@ impl IconCache {
         }
     }
 
-    pub fn insert_loaded(&mut self, loaded: Vec<LoadedIcon>) {
+    pub fn insert_loaded(&mut self, loaded: Vec<LoadedIcon>, max_entries: usize) {
         for (path, data) in loaded {
             self.pending.remove(&path);
             let handle = data.map(|(rgba, w, h)| image::Handle::from_rgba(w, h, rgba));
-            self.handles.insert(path, handle);
+            self.clock = self.clock.wrapping_add(1);
+            self.handles.insert(path, (handle, self.clock));
         }
+        self.trim_if_large(max_entries);
+    }
+
+    pub fn clear_failed(&mut self) {
+        self.handles.retain(|_, (handle, _)| handle.is_some());
     }
 
     pub fn trim_if_large(&mut self, max_entries: usize) {
@@ -104,8 +136,13 @@ impl IconCache {
             return;
         }
         let drop_count = self.handles.len() - max_entries;
-        let keys: Vec<PathBuf> = self.handles.keys().take(drop_count).cloned().collect();
-        for key in keys {
+        let mut by_age: Vec<(PathBuf, u64)> = self
+            .handles
+            .iter()
+            .map(|(k, (_, stamp))| (k.clone(), *stamp))
+            .collect();
+        by_age.select_nth_unstable_by_key(drop_count, |(_, stamp)| *stamp);
+        for (key, _) in by_age.into_iter().take(drop_count) {
             self.handles.remove(&key);
         }
     }
@@ -120,7 +157,6 @@ mod tests {
         let rgba = rasterize_svg(APP_LOGO_SVG, 32).expect("rasterize logo");
         assert_eq!(rgba.len(), 32 * 32 * 4);
         assert!(rgba.chunks(4).any(|px| px[3] > 200));
-        // the mark uses currentColor; make sure it renders white, not missing/black
         assert!(rgba.chunks(4).any(|px| px[0] > 200 && px[3] > 200));
     }
 }

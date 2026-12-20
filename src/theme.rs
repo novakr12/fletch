@@ -170,13 +170,9 @@ pub fn divider_bar(palette: Palette) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
-pub fn accent_bar(palette: Palette, active: bool) -> impl Fn(&Theme) -> container::Style {
+pub fn accent_bar(palette: Palette) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
-        background: Some(Background::Color(if active {
-            palette.accent
-        } else {
-            Color::TRANSPARENT
-        })),
+        background: Some(Background::Color(palette.accent)),
         border: Border {
             color: Color::TRANSPARENT,
             width: 0.0,
@@ -351,29 +347,19 @@ pub fn form_input(palette: Palette) -> impl Fn(&Theme, text_input::Status) -> te
     }
 }
 
-pub fn row_button(
-    palette: Palette,
-    selected: bool,
-) -> impl Fn(&Theme, button::Status) -> button::Style {
+pub fn row_button(palette: Palette) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
-        let bg = if selected {
-            Some(Background::Color(palette.row_selected))
-        } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+        let bg = if matches!(status, button::Status::Hovered | button::Status::Pressed) {
             Some(Background::Color(palette.row_hover))
         } else {
             None
-        };
-        let border_color = if selected {
-            with_alpha(palette.accent, 0.38)
-        } else {
-            Color::TRANSPARENT
         };
         button::Style {
             background: bg,
             text_color: palette.text,
             border: Border {
-                color: border_color,
-                width: if selected { 1.0 } else { 0.0 },
+                color: Color::TRANSPARENT,
+                width: 0.0,
                 radius: Radius::from(9.0),
             },
             shadow: Shadow::default(),

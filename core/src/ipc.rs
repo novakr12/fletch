@@ -1,6 +1,12 @@
 use std::io;
 use std::path::{Path, PathBuf};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc::UnboundedSender;
+
+const MAX_IPC_LINE_BYTES: u64 = 256;
+const IPC_IO_TIMEOUT: Duration = Duration::from_secs(2);
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IpcCommand {
@@ -42,10 +48,15 @@ impl IpcCommand {
 
 #[cfg(target_os = "linux")]
 pub fn socket_path() -> PathBuf {
-    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR")
+        && !runtime.is_empty()
+    {
         PathBuf::from(runtime).join("fletch.sock")
     } else {
-        std::env::temp_dir().join("fletch.sock")
+        let uid = unsafe { libc::geteuid() };
+        std::env::temp_dir()
+            .join(format!("fletch-{uid}"))
+            .join("fletch.sock")
     }
 }
 
@@ -54,16 +65,82 @@ pub fn port_file_path() -> PathBuf {
     crate::config::data_dir().join("ipc.port")
 }
 
+async fn handle_connection<S>(
+    stream: S,
+    tx: UnboundedSender<IpcCommand>,
+    expected_token: Option<&str>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (read_half, mut write_half) = tokio::io::split(stream);
+    let mut reader = BufReader::new(read_half.take(MAX_IPC_LINE_BYTES));
+    let mut line = String::new();
+    let Ok(Ok(read)) = tokio::time::timeout(IPC_IO_TIMEOUT, reader.read_line(&mut line)).await
+    else {
+        return;
+    };
+    if read == 0 {
+        return;
+    }
+
+    let trimmed = line.trim();
+    let cmd_str = match expected_token {
+        Some(token) => {
+            let Some((provided, rest)) = trimmed.split_once(' ') else {
+                return;
+            };
+            if !constant_time_eq(provided.as_bytes(), token.as_bytes()) {
+                return;
+            }
+            rest
+        }
+        None => trimmed,
+    };
+
+    if let Some(cmd) = IpcCommand::parse(cmd_str) {
+        let reply: &[u8] = if cmd == IpcCommand::Ping {
+            b"pong\n"
+        } else {
+            let _ = tx.send(cmd);
+            b"ok\n"
+        };
+        let _ = tokio::time::timeout(IPC_IO_TIMEOUT, write_half.write_all(reply)).await;
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn generate_auth_token() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+
+    let s1 = RandomState::new().build_hasher().finish();
+    let s2 = RandomState::new().build_hasher().finish();
+    let pid = u64::from(std::process::id());
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    format!("{:016x}{:016x}", s1 ^ pid, s2 ^ nanos)
+}
+
 /// Bind an IPC server and forward received commands to `tx`.
 #[cfg(target_os = "linux")]
-pub async fn serve(
-    path: PathBuf,
-    tx: tokio::sync::mpsc::UnboundedSender<IpcCommand>,
-) -> io::Result<()> {
+pub async fn serve(path: PathBuf, tx: UnboundedSender<IpcCommand>) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
     use tokio::net::UnixListener;
 
     if path.exists() {
-        // Check if another instance is actively listening.
         if send_command_to_socket(&path, IpcCommand::Ping)
             .await
             .is_ok()
@@ -78,29 +155,26 @@ pub async fn serve(
 
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
+        if std::env::var_os("XDG_RUNTIME_DIR").is_none_or(|v| v.is_empty()) {
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
     }
 
     let listener = UnixListener::bind(&path)?;
+    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+
     loop {
-        let Ok((stream, _)) = listener.accept().await else {
-            continue;
-        };
-        let tx = tx.clone();
-        tokio::spawn(async move {
-            let (read_half, mut write_half) = stream.into_split();
-            let mut reader = BufReader::new(read_half);
-            let mut line = String::new();
-            if reader.read_line(&mut line).await.is_ok()
-                && let Some(cmd) = IpcCommand::parse(&line)
-            {
-                if cmd == IpcCommand::Ping {
-                    let _ = write_half.write_all(b"pong\n").await;
-                } else {
-                    let _ = tx.send(cmd);
-                    let _ = write_half.write_all(b"ok\n").await;
-                }
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    handle_connection(stream, tx, None).await;
+                });
             }
-        });
+            Err(_) => {
+                tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+            }
+        }
     }
 }
 
@@ -108,48 +182,61 @@ pub async fn serve(
 pub async fn send_command_to_socket(path: &Path, cmd: IpcCommand) -> io::Result<String> {
     use tokio::net::UnixStream;
 
-    let mut stream = UnixStream::connect(path).await?;
-    stream.write_all(cmd.as_wire().as_bytes()).await?;
-    stream.write_all(b"\n").await?;
-    stream.flush().await?;
+    let mut stream = tokio::time::timeout(IPC_IO_TIMEOUT, UnixStream::connect(path))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC connect timed out"))??;
+    let payload = format!("{}\n", cmd.as_wire());
+    tokio::time::timeout(IPC_IO_TIMEOUT, async {
+        stream.write_all(payload.as_bytes()).await?;
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC write timed out"))??;
 
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::new(stream.take(MAX_IPC_LINE_BYTES));
     let mut reply = String::new();
-    let _ = reader.read_line(&mut reply).await?;
+    let _ = tokio::time::timeout(IPC_IO_TIMEOUT, reader.read_line(&mut reply))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC read timed out"))??;
     Ok(reply.trim().to_string())
 }
 
 #[cfg(target_os = "windows")]
-pub async fn serve(
-    port_file: PathBuf,
-    tx: tokio::sync::mpsc::UnboundedSender<IpcCommand>,
-) -> io::Result<()> {
+pub async fn serve(port_file: PathBuf, tx: UnboundedSender<IpcCommand>) -> io::Result<()> {
+    use std::sync::Arc;
     use tokio::net::TcpListener;
+
+    if port_file.exists() {
+        if send_command_to_port(&port_file, IpcCommand::Ping)
+            .await
+            .is_ok()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "another fletch instance is already running",
+            ));
+        }
+    }
 
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let port = listener.local_addr()?.port();
-    crate::write_file_atomic(&port_file, port.to_string().as_bytes())?;
+    let token = Arc::new(generate_auth_token());
+    let contents = format!("{port}:{token}");
+    crate::write_file_atomic(&port_file, contents.as_bytes())?;
 
     loop {
-        let Ok((stream, _)) = listener.accept().await else {
-            continue;
-        };
-        let tx = tx.clone();
-        tokio::spawn(async move {
-            let (read_half, mut write_half) = stream.into_split();
-            let mut reader = BufReader::new(read_half);
-            let mut line = String::new();
-            if reader.read_line(&mut line).await.is_ok()
-                && let Some(cmd) = IpcCommand::parse(&line)
-            {
-                if cmd == IpcCommand::Ping {
-                    let _ = write_half.write_all(b"pong\n").await;
-                } else {
-                    let _ = tx.send(cmd);
-                    let _ = write_half.write_all(b"ok\n").await;
-                }
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                let tx = tx.clone();
+                let token = Arc::clone(&token);
+                tokio::spawn(async move {
+                    handle_connection(stream, tx, Some(token.as_str())).await;
+                });
             }
-        });
+            Err(_) => {
+                tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+            }
+        }
     }
 }
 
@@ -157,19 +244,31 @@ pub async fn serve(
 pub async fn send_command_to_port(port_file: &Path, cmd: IpcCommand) -> io::Result<String> {
     use tokio::net::TcpStream;
 
-    let raw = std::fs::read_to_string(port_file)?;
-    let port = raw
+    let raw = tokio::fs::read_to_string(port_file).await?;
+    let (port_str, token) = raw
         .trim()
+        .split_once(':')
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid ipc port file"))?;
+    let port = port_str
         .parse::<u16>()
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid ipc port"))?;
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
-    stream.write_all(cmd.as_wire().as_bytes()).await?;
-    stream.write_all(b"\n").await?;
-    stream.flush().await?;
 
-    let mut reader = BufReader::new(stream);
+    let mut stream = tokio::time::timeout(IPC_IO_TIMEOUT, TcpStream::connect(("127.0.0.1", port)))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC connect timed out"))??;
+    let payload = format!("{token} {}\n", cmd.as_wire());
+    tokio::time::timeout(IPC_IO_TIMEOUT, async {
+        stream.write_all(payload.as_bytes()).await?;
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC write timed out"))??;
+
+    let mut reader = BufReader::new(stream.take(MAX_IPC_LINE_BYTES));
     let mut reply = String::new();
-    let _ = reader.read_line(&mut reply).await?;
+    let _ = tokio::time::timeout(IPC_IO_TIMEOUT, reader.read_line(&mut reply))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC read timed out"))??;
     Ok(reply.trim().to_string())
 }
 
@@ -213,6 +312,14 @@ mod tests {
         assert_eq!(IpcCommand::parse("unknown"), None);
     }
 
+    #[test]
+    fn auth_token_and_constant_time_eq() {
+        let tok = generate_auth_token();
+        assert_eq!(tok.len(), 32);
+        assert!(constant_time_eq(tok.as_bytes(), tok.as_bytes()));
+        assert!(!constant_time_eq(tok.as_bytes(), b"wrong"));
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn unix_socket_round_trip_and_stale_cleanup() {
@@ -222,7 +329,6 @@ mod tests {
             .unwrap_or(0);
         let sock =
             std::env::temp_dir().join(format!("fletch-ipc-{}-{nanos}.sock", std::process::id()));
-        // Create a stale file to verify serve() removes it cleanly.
         std::fs::write(&sock, b"stale").expect("write stale");
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -231,7 +337,6 @@ mod tests {
             let _ = serve(sock_clone, tx).await;
         });
 
-        // Wait briefly for socket bind.
         let mut ready = false;
         for _ in 0..20 {
             if let Ok(reply) = send_command_to_socket(&sock, IpcCommand::Ping).await

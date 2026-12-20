@@ -1,6 +1,6 @@
 use std::io;
 #[cfg(not(target_os = "windows"))]
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SystemActionKind {
@@ -145,17 +145,28 @@ pub fn builtin_system_commands(media: Option<&MediaInfo>) -> Vec<SystemCommand> 
 }
 
 #[cfg(target_os = "linux")]
+async fn session_bus() -> io::Result<zbus::Connection> {
+    static CONN: tokio::sync::OnceCell<zbus::Connection> = tokio::sync::OnceCell::const_new();
+    CONN.get_or_try_init(|| async { zbus::Connection::session().await.map_err(io::Error::other) })
+        .await
+        .cloned()
+}
+
+#[cfg(target_os = "linux")]
 pub async fn query_active_media() -> Option<MediaInfo> {
     let future = async {
-        let conn = zbus::Connection::session().await.ok()?;
-        let dbus = zbus::Proxy::new(
-            &conn,
-            "org.freedesktop.DBus",
-            "/org/freedesktop/DBus",
-            "org.freedesktop.DBus",
-        )
-        .await
-        .ok()?;
+        let conn = session_bus().await.ok()?;
+        let dbus: zbus::Proxy<'_> = zbus::proxy::Builder::new(&conn)
+            .destination("org.freedesktop.DBus")
+            .ok()?
+            .path("/org/freedesktop/DBus")
+            .ok()?
+            .interface("org.freedesktop.DBus")
+            .ok()?
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .await
+            .ok()?;
         let names: Vec<String> = dbus.call("ListNames", &()).await.ok()?;
 
         let mut fallback: Option<MediaInfo> = None;
@@ -163,13 +174,17 @@ pub async fn query_active_media() -> Option<MediaInfo> {
             .into_iter()
             .filter(|n| n.starts_with("org.mpris.MediaPlayer2."))
         {
-            let Ok(player) = zbus::Proxy::new(
-                &conn,
-                name.as_str(),
-                "/org/mpris/MediaPlayer2",
-                "org.mpris.MediaPlayer2.Player",
-            )
-            .await
+            let Ok(player_builder) = zbus::proxy::Builder::<zbus::Proxy<'_>>::new(&conn)
+                .destination(name.as_str())
+                .and_then(|b| b.path("/org/mpris/MediaPlayer2"))
+                .and_then(|b| b.interface("org.mpris.MediaPlayer2.Player"))
+            else {
+                continue;
+            };
+            let Ok(player) = player_builder
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build()
+                .await
             else {
                 continue;
             };
@@ -250,17 +265,18 @@ pub async fn control_media(action: SystemActionKind) -> io::Result<()> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no active MPRIS player"))?;
 
     let future = async move {
-        let conn = zbus::Connection::session()
+        let conn = session_bus().await?;
+        let proxy: zbus::Proxy<'_> = zbus::proxy::Builder::new(&conn)
+            .destination(target.bus_name.as_str())
+            .map_err(io::Error::other)?
+            .path("/org/mpris/MediaPlayer2")
+            .map_err(io::Error::other)?
+            .interface("org.mpris.MediaPlayer2.Player")
+            .map_err(io::Error::other)?
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
             .await
             .map_err(io::Error::other)?;
-        let proxy = zbus::Proxy::new(
-            &conn,
-            target.bus_name.as_str(),
-            "/org/mpris/MediaPlayer2",
-            "org.mpris.MediaPlayer2.Player",
-        )
-        .await
-        .map_err(io::Error::other)?;
         proxy
             .call_noreply(method, &())
             .await
@@ -299,14 +315,42 @@ pub fn execute_system_action(action: SystemActionKind) -> io::Result<()> {
             }
             SystemActionKind::Logout => {
                 if let Ok(session) = std::env::var("XDG_SESSION_ID")
-                    && !session.is_empty()
+                    && !session.trim().is_empty()
                 {
-                    spawn_quiet("loginctl", &["terminate-session", &session])?;
-                } else {
-                    let user = std::env::var("USER").unwrap_or_default();
-                    spawn_quiet("loginctl", &["terminate-user", &user])?;
+                    spawn_quiet("loginctl", &["terminate-session", session.trim()])?;
+                    return Ok(());
                 }
-                Ok(())
+                if let Ok(user) = std::env::var("USER")
+                    && !user.trim().is_empty()
+                {
+                    if let Ok(out) = Command::new("loginctl")
+                        .args(["list-sessions", "--no-legend"])
+                        .output()
+                        && out.status.success()
+                    {
+                        let stdout = String::from_utf8_lossy(&out.stdout);
+                        for line in stdout.lines() {
+                            let mut parts = line.split_whitespace();
+                            let Some(sid) = parts.next() else {
+                                continue;
+                            };
+                            let _uid = parts.next();
+                            let Some(sess_user) = parts.next() else {
+                                continue;
+                            };
+                            if sess_user == user.trim() {
+                                spawn_quiet("loginctl", &["terminate-session", sid])?;
+                                return Ok(());
+                            }
+                        }
+                    }
+                    spawn_quiet("loginctl", &["terminate-user", user.trim()])?;
+                    return Ok(());
+                }
+                Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "cannot determine active session or USER for logout",
+                ))
             }
             SystemActionKind::MediaPlayPause
             | SystemActionKind::MediaNext
@@ -398,13 +442,9 @@ pub fn execute_system_action(action: SystemActionKind) -> io::Result<()> {
 
 #[cfg(not(target_os = "windows"))]
 fn spawn_quiet(program: &str, args: &[&str]) -> io::Result<()> {
-    Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    Ok(())
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    crate::spawn_detached(cmd)
 }
 
 #[cfg(test)]

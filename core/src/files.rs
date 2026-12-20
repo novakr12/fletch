@@ -1,21 +1,14 @@
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "windows"))]
+use std::process::Command;
+#[cfg(target_os = "windows")]
 use std::process::{Command, Stdio};
 use walkdir::{DirEntry, WalkDir};
 
-const IGNORED_DIRS: &[&str] = &[
-    ".git",
-    "node_modules",
-    "target",
-    ".cache",
-    "build",
-    "dist",
-    "__pycache__",
-    ".venv",
-    ".cargo",
-    ".rustup",
-];
+const MAX_INDEX_DEPTH: usize = 8;
+const IGNORED_DIRS: &[&str] = &["node_modules", "target", "build", "dist", "__pycache__"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileEntry {
@@ -36,15 +29,24 @@ fn should_descend(entry: &DirEntry) -> bool {
     if name.starts_with('.') {
         return false;
     }
-    !IGNORED_DIRS.contains(&name.as_ref())
+    #[cfg(windows)]
+    {
+        !IGNORED_DIRS
+            .iter()
+            .any(|ignored| ignored.eq_ignore_ascii_case(name.as_ref()))
+    }
+    #[cfg(not(windows))]
+    {
+        !IGNORED_DIRS.contains(&name.as_ref())
+    }
 }
 
-fn display_parent(path: &Path) -> String {
+fn display_parent(path: &Path, home: Option<&Path>) -> String {
     let Some(parent) = path.parent() else {
         return String::new();
     };
-    if let Some(home) = dirs::home_dir()
-        && let Ok(rel) = parent.strip_prefix(&home)
+    if let Some(home) = home
+        && let Ok(rel) = parent.strip_prefix(home)
     {
         if rel.as_os_str().is_empty() {
             return "~".to_string();
@@ -55,42 +57,73 @@ fn display_parent(path: &Path) -> String {
 }
 
 /// Index files and directories under `roots`, pruning build/cache/VCS and dot
-/// directories and stopping once `max_files` entries are collected.
+/// directories, capping depth, and interleaving roots fairly until `max_files`
+/// entries are collected.
 pub fn index_files(roots: &[PathBuf], max_files: usize) -> Vec<FileEntry> {
     if max_files == 0 {
         return Vec::new();
     }
 
+    let home = dirs::home_dir();
     let mut results = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
 
+    // Deduplicate identical or nested roots up front to avoid redundant walks.
+    let mut active_roots: Vec<&Path> = Vec::new();
     for root in roots {
         if !root.is_dir() {
             continue;
         }
-        for entry in WalkDir::new(root)
-            .follow_links(false)
-            .into_iter()
-            .filter_entry(should_descend)
-            .filter_map(Result::ok)
+        if active_roots
+            .iter()
+            .any(|existing| root.starts_with(existing))
         {
-            if entry.depth() == 0 {
-                continue;
+            continue;
+        }
+        active_roots.retain(|existing| !existing.starts_with(root));
+        active_roots.push(root.as_path());
+    }
+
+    let mut walkers: Vec<_> = active_roots
+        .into_iter()
+        .map(|root| {
+            WalkDir::new(root)
+                .max_depth(MAX_INDEX_DEPTH)
+                .follow_links(false)
+                .into_iter()
+                .filter_entry(should_descend)
+        })
+        .collect();
+
+    let dedup_needed = walkers.len() > 1;
+    let mut progressed = true;
+    while progressed && results.len() < max_files {
+        progressed = false;
+        for walker in &mut walkers {
+            for next in walker.by_ref() {
+                let Ok(entry) = next else {
+                    continue;
+                };
+                if entry.depth() == 0 {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') {
+                    continue;
+                }
+                let path = entry.path().to_path_buf();
+                if dedup_needed && !seen.insert(path.clone()) {
+                    continue;
+                }
+                results.push(FileEntry {
+                    name,
+                    parent_display: display_parent(&path, home.as_deref()),
+                    is_dir: entry.file_type().is_dir(),
+                    path,
+                });
+                progressed = true;
+                break;
             }
-            let path = entry.path().to_path_buf();
-            if !seen.insert(path.clone()) {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') {
-                continue;
-            }
-            results.push(FileEntry {
-                name,
-                parent_display: display_parent(&path),
-                is_dir: entry.file_type().is_dir(),
-                path,
-            });
             if results.len() >= max_files {
                 return results;
             }
@@ -104,36 +137,21 @@ pub fn index_files(roots: &[PathBuf], max_files: usize) -> Vec<FileEntry> {
 pub fn open_path(path: &Path) -> io::Result<()> {
     #[cfg(target_os = "windows")]
     {
-        Command::new("cmd")
-            .args(["/C", "start", ""])
-            .arg(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        Ok(())
+        crate::shell_execute_open(path.as_os_str())
     }
 
     #[cfg(target_os = "macos")]
     {
-        Command::new("open")
-            .arg(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        Ok(())
+        let mut cmd = Command::new("open");
+        cmd.arg(path);
+        crate::spawn_detached(cmd)
     }
 
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
-        Command::new("xdg-open")
-            .arg(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        Ok(())
+        let mut cmd = Command::new("xdg-open");
+        cmd.arg(path);
+        crate::spawn_detached(cmd)
     }
 }
 
@@ -141,8 +159,10 @@ pub fn open_path(path: &Path) -> io::Result<()> {
 pub fn reveal_in_folder(path: &Path) -> io::Result<()> {
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        let escaped = path.display().to_string().replace('"', "\"\"");
         Command::new("explorer")
-            .arg(format!("/select,{}", path.display()))
+            .raw_arg(format!("/select,\"{escaped}\""))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -152,14 +172,9 @@ pub fn reveal_in_folder(path: &Path) -> io::Result<()> {
 
     #[cfg(target_os = "macos")]
     {
-        Command::new("open")
-            .arg("-R")
-            .arg(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        Ok(())
+        let mut cmd = Command::new("open");
+        cmd.arg("-R").arg(path);
+        crate::spawn_detached(cmd)
     }
 
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]

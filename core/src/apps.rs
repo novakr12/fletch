@@ -1,9 +1,12 @@
+#[cfg(target_os = "linux")]
+use std::collections::HashMap;
 use std::collections::HashSet;
 #[cfg(target_os = "linux")]
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+#[cfg(not(target_os = "windows"))]
+use std::process::Command;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppEntry {
@@ -20,6 +23,14 @@ pub struct AppEntry {
 
 /// Parse an XDG `.desktop` file into an `AppEntry`.
 pub fn parse_desktop_entry(content: &str, desktop_path: &Path) -> Option<AppEntry> {
+    parse_desktop_entry_inner(content, desktop_path, None)
+}
+
+fn parse_desktop_entry_inner(
+    content: &str,
+    desktop_path: &Path,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] icon_index: Option<&IconIndex>,
+) -> Option<AppEntry> {
     let mut in_desktop_entry = false;
     let mut entry_type: Option<String> = None;
     let mut name: Option<String> = None;
@@ -88,7 +99,13 @@ pub fn parse_desktop_entry(content: &str, desktop_path: &Path) -> Option<AppEntr
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| name.clone());
 
-    let icon_path = icon.as_deref().and_then(resolve_icon_path);
+    let icon_path = icon.as_deref().and_then(|name| {
+        #[cfg(target_os = "linux")]
+        if let Some(index) = icon_index {
+            return index.resolve(name);
+        }
+        resolve_icon_path(name)
+    });
 
     Some(AppEntry {
         id,
@@ -112,6 +129,7 @@ pub fn split_exec_args(exec: &str) -> Vec<String> {
     let mut in_double = false;
     let mut chars = exec.chars().peekable();
     let mut had_token = false;
+    let mut quoted_has_content = false;
 
     while let Some(c) = chars.next() {
         if in_single {
@@ -119,30 +137,45 @@ pub fn split_exec_args(exec: &str) -> Vec<String> {
                 in_single = false;
             } else {
                 current.push(c);
+                quoted_has_content = true;
             }
             continue;
         }
         if in_double {
             match c {
-                '"' => in_double = false,
+                '"' => {
+                    in_double = false;
+                    if quoted_has_content {
+                        had_token = true;
+                    }
+                    quoted_has_content = false;
+                }
                 '\\' => {
                     if let Some(escaped) = chars.next() {
                         current.push(escaped);
+                        quoted_has_content = true;
                     }
                 }
                 '%' => match chars.peek().copied() {
                     Some('%') => {
                         chars.next();
                         current.push('%');
+                        quoted_has_content = true;
                     }
                     Some(
                         'f' | 'F' | 'u' | 'U' | 'i' | 'c' | 'k' | 'd' | 'D' | 'n' | 'N' | 'v' | 'm',
                     ) => {
                         chars.next();
                     }
-                    _ => current.push('%'),
+                    _ => {
+                        current.push('%');
+                        quoted_has_content = true;
+                    }
                 },
-                _ => current.push(c),
+                _ => {
+                    current.push(c);
+                    quoted_has_content = true;
+                }
             }
             continue;
         }
@@ -150,11 +183,11 @@ pub fn split_exec_args(exec: &str) -> Vec<String> {
         match c {
             '\'' => {
                 in_single = true;
-                had_token = true;
+                quoted_has_content = false;
             }
             '"' => {
                 in_double = true;
-                had_token = true;
+                quoted_has_content = false;
             }
             '\\' => {
                 if let Some(escaped) = chars.next() {
@@ -198,27 +231,22 @@ pub fn split_exec_args(exec: &str) -> Vec<String> {
     args
 }
 
-/// Resolve an icon name or absolute path across standard XDG icon directories.
-pub fn resolve_icon_path(icon: &str) -> Option<PathBuf> {
-    let as_path = Path::new(icon);
-    if as_path.is_absolute() {
-        return as_path.is_file().then(|| as_path.to_path_buf());
-    }
+#[cfg(not(target_os = "linux"))]
+struct IconIndex;
 
-    #[cfg(target_os = "linux")]
-    {
-        let mut bases = Vec::new();
-        if let Some(data) = dirs::data_local_dir() {
-            bases.push(data.join("icons"));
-            bases.push(data.join("flatpak/exports/share/icons"));
-        }
-        if let Some(home) = dirs::home_dir() {
-            bases.push(home.join(".icons"));
-        }
-        bases.push(PathBuf::from("/usr/share/icons"));
-        bases.push(PathBuf::from("/usr/local/share/icons"));
-        bases.push(PathBuf::from("/var/lib/flatpak/exports/share/icons"));
+#[cfg(target_os = "linux")]
+struct IconIndex {
+    by_stem: HashMap<String, PathBuf>,
+    by_name: HashMap<String, PathBuf>,
+}
 
+#[cfg(target_os = "linux")]
+impl IconIndex {
+    fn build() -> Self {
+        let mut by_stem = HashMap::new();
+        let mut by_name = HashMap::new();
+
+        let (bases, pixmaps) = linux_icon_dirs();
         let themes = ["hicolor", "Adwaita", "breeze", "Papirus", "Papirus-Dark"];
         let subdirs = [
             "scalable/apps",
@@ -229,7 +257,6 @@ pub fn resolve_icon_path(icon: &str) -> Option<PathBuf> {
             "48x48/apps",
             "32x32/apps",
         ];
-        let exts = ["svg", "png", "xpm"];
 
         for base in &bases {
             if !base.is_dir() {
@@ -242,34 +269,138 @@ pub fn resolve_icon_path(icon: &str) -> Option<PathBuf> {
                 }
                 for sub in subdirs {
                     let dir = theme_dir.join(sub);
-                    for ext in exts {
-                        let candidate = dir.join(format!("{icon}.{ext}"));
-                        if candidate.is_file() {
-                            return Some(candidate);
+                    let Ok(entries) = fs::read_dir(&dir) else {
+                        continue;
+                    };
+                    for entry in entries.filter_map(Result::ok) {
+                        let path = entry.path();
+                        let ext = path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(str::to_ascii_lowercase);
+                        if !matches!(ext.as_deref(), Some("svg" | "svgz" | "png" | "xpm")) {
+                            continue;
+                        }
+                        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                            let priority = icon_ext_priority(ext.as_deref());
+                            by_stem
+                                .entry(stem.to_string())
+                                .and_modify(|existing: &mut PathBuf| {
+                                    let existing_ext = existing
+                                        .extension()
+                                        .and_then(|e| e.to_str())
+                                        .map(str::to_ascii_lowercase);
+                                    if priority < icon_ext_priority(existing_ext.as_deref()) {
+                                        *existing = path.clone();
+                                    }
+                                })
+                                .or_insert_with(|| path.clone());
+                        }
+                        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                            by_name.entry(name.to_string()).or_insert(path);
                         }
                     }
                 }
             }
         }
 
-        for pixmap_dir in [
-            PathBuf::from("/usr/share/pixmaps"),
-            PathBuf::from("/usr/local/share/pixmaps"),
-        ] {
-            for ext in exts {
-                let candidate = pixmap_dir.join(format!("{icon}.{ext}"));
-                if candidate.is_file() {
-                    return Some(candidate);
+        for pixmap_dir in &pixmaps {
+            let Ok(entries) = fs::read_dir(pixmap_dir) else {
+                continue;
+            };
+            for entry in entries.filter_map(Result::ok) {
+                let path = entry.path();
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    by_name
+                        .entry(name.to_string())
+                        .or_insert_with(|| path.clone());
+                }
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    by_stem.entry(stem.to_string()).or_insert(path);
                 }
             }
-            let direct = pixmap_dir.join(icon);
-            if direct.is_file() {
-                return Some(direct);
-            }
         }
+
+        Self { by_stem, by_name }
     }
 
-    None
+    fn resolve(&self, icon: &str) -> Option<PathBuf> {
+        let as_path = Path::new(icon);
+        if as_path.is_absolute() {
+            return as_path.is_file().then(|| as_path.to_path_buf());
+        }
+        self.by_stem
+            .get(icon)
+            .or_else(|| self.by_name.get(icon))
+            .cloned()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn icon_ext_priority(ext: Option<&str>) -> u8 {
+    match ext {
+        Some("svg") => 0,
+        Some("svgz") => 1,
+        Some("png") => 2,
+        Some("xpm") => 3,
+        _ => 4,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_icon_dirs() -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut bases = Vec::new();
+    let mut pixmaps = Vec::new();
+    let push_unique = |list: &mut Vec<PathBuf>, path: PathBuf| {
+        if !list.contains(&path) {
+            list.push(path);
+        }
+    };
+
+    if let Some(data) = dirs::data_local_dir() {
+        push_unique(&mut bases, data.join("icons"));
+        push_unique(&mut bases, data.join("flatpak/exports/share/icons"));
+        push_unique(&mut pixmaps, data.join("pixmaps"));
+    }
+    if let Some(home) = dirs::home_dir() {
+        push_unique(&mut bases, home.join(".icons"));
+    }
+    if let Ok(xdg_dirs) = std::env::var("XDG_DATA_DIRS") {
+        for part in xdg_dirs.split(':').filter(|s| !s.is_empty()) {
+            let root = PathBuf::from(part);
+            push_unique(&mut bases, root.join("icons"));
+            push_unique(&mut pixmaps, root.join("pixmaps"));
+        }
+    }
+    for fallback in [
+        "/usr/local/share/icons",
+        "/usr/share/icons",
+        "/var/lib/flatpak/exports/share/icons",
+    ] {
+        push_unique(&mut bases, PathBuf::from(fallback));
+    }
+    for fallback in ["/usr/local/share/pixmaps", "/usr/share/pixmaps"] {
+        push_unique(&mut pixmaps, PathBuf::from(fallback));
+    }
+    (bases, pixmaps)
+}
+
+/// Resolve an icon name or absolute path across standard XDG icon directories.
+pub fn resolve_icon_path(icon: &str) -> Option<PathBuf> {
+    let as_path = Path::new(icon);
+    if as_path.is_absolute() {
+        return as_path.is_file().then(|| as_path.to_path_buf());
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        IconIndex::build().resolve(icon)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 /// Discover installed applications on Linux (XDG `.desktop`) and Windows (Start Menu `.lnk`).
@@ -279,6 +410,7 @@ pub fn discover_apps() -> Vec<AppEntry> {
 
     #[cfg(target_os = "linux")]
     {
+        let icon_index = IconIndex::build();
         for dir in linux_application_dirs() {
             if !dir.is_dir() {
                 continue;
@@ -299,7 +431,7 @@ pub fn discover_apps() -> Vec<AppEntry> {
                 let Ok(content) = fs::read_to_string(&path) else {
                     continue;
                 };
-                if let Some(app) = parse_desktop_entry(&content, &path) {
+                if let Some(app) = parse_desktop_entry_inner(&content, &path, Some(&icon_index)) {
                     apps.push(app);
                 }
             }
@@ -410,13 +542,7 @@ fn walk_desktop_files(root: &Path) -> Vec<PathBuf> {
 pub fn launch_app(app: &AppEntry) -> io::Result<()> {
     #[cfg(target_os = "windows")]
     {
-        Command::new("cmd")
-            .args(["/C", "start", "", &app.exec])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        Ok(())
+        crate::shell_execute_open(std::ffi::OsStr::new(&app.exec))
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -430,37 +556,42 @@ pub fn launch_app(app: &AppEntry) -> io::Result<()> {
         };
 
         if app.terminal {
-            let terminals: [(&str, &[&str]); 6] = [
+            if let Ok(term) = std::env::var("TERMINAL")
+                && !term.trim().is_empty()
+            {
+                let mut cmd = Command::new(term.trim());
+                cmd.arg("-e").arg(program).args(args);
+                if crate::spawn_detached(cmd).is_ok() {
+                    return Ok(());
+                }
+            }
+            let terminals: [(&str, &[&str]); 9] = [
+                ("xdg-terminal-exec", &[]),
                 ("ghostty", &["-e"]),
                 ("kitty", &["--"]),
                 ("alacritty", &["-e"]),
                 ("foot", &["--"]),
                 ("wezterm", &["start", "--"]),
+                ("gnome-terminal", &["--"]),
+                ("konsole", &["-e"]),
                 ("xterm", &["-e"]),
             ];
             for (term, flag) in terminals {
-                if let Ok(child) = Command::new(term)
-                    .args(flag)
-                    .arg(program)
-                    .args(args)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                {
-                    let _ = child;
+                let mut cmd = Command::new(term);
+                cmd.args(flag).arg(program).args(args);
+                if crate::spawn_detached(cmd).is_ok() {
                     return Ok(());
                 }
             }
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no terminal emulator found to launch terminal application",
+            ));
         }
 
-        Command::new(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        Ok(())
+        let mut cmd = Command::new(program);
+        cmd.args(args);
+        crate::spawn_detached(cmd)
     }
 }
 
@@ -518,6 +649,10 @@ Exec=/usr/bin/code --new-window %F
         assert_eq!(
             split_exec_args(r#"'/opt/My App/bin' --arg\ 1 %F"#),
             vec!["/opt/My App/bin", "--arg 1"]
+        );
+        assert_eq!(
+            split_exec_args(r#"/usr/bin/app "%U""#),
+            vec!["/usr/bin/app"]
         );
     }
 }

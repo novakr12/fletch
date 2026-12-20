@@ -1,6 +1,9 @@
 use serde_json::Value;
 use std::io;
-use std::process::Command;
+#[cfg(target_os = "linux")]
+use std::process::{Command, Stdio};
+
+const SELF_APP_ID: &str = "io.github.novakr12.Fletch";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowBackend {
@@ -36,7 +39,7 @@ pub fn parse_umbriel_windows(json: &str) -> Vec<WindowEntry> {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        if app_class == "io.github.novakr12.Fletch" {
+        if app_class == SELF_APP_ID {
             continue;
         }
         let title = item
@@ -87,7 +90,7 @@ pub fn parse_hyprland_clients(json: &str) -> Vec<WindowEntry> {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        if title.is_empty() && app_class.is_empty() {
+        if app_class == SELF_APP_ID || (title.is_empty() && app_class.is_empty()) {
             continue;
         }
         let workspace = item
@@ -147,7 +150,7 @@ fn collect_sway_nodes(node: &Value, workspace: Option<&str>, out: &mut Vec<Windo
             })
             .unwrap_or_default()
             .to_string();
-        if !title.is_empty() || !app_class.is_empty() {
+        if app_class != SELF_APP_ID && (!title.is_empty() || !app_class.is_empty()) {
             out.push(WindowEntry {
                 id: id.to_string(),
                 title: if title.is_empty() {
@@ -191,7 +194,7 @@ pub fn parse_niri_windows(json: &str) -> Vec<WindowEntry> {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        if title.is_empty() && app_class.is_empty() {
+        if app_class == SELF_APP_ID || (title.is_empty() && app_class.is_empty()) {
             continue;
         }
         let workspace = item
@@ -232,7 +235,10 @@ pub fn parse_wmctrl_list(output: &str) -> Vec<WindowEntry> {
         };
         let title = parts.collect::<Vec<&str>>().join(" ");
         let app_class = wm_class.rsplit('.').next().unwrap_or(wm_class).to_string();
-        if title.is_empty() && app_class.is_empty() {
+        if app_class.eq_ignore_ascii_case("fletch")
+            || app_class == SELF_APP_ID
+            || (title.is_empty() && app_class.is_empty())
+        {
             continue;
         }
         windows.push(WindowEntry {
@@ -295,38 +301,47 @@ pub fn list_windows() -> Vec<WindowEntry> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn run_focus(program: &str, args: &[&str]) -> io::Result<()> {
+    let status = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other(format!("{program} exited with {status}")));
+    }
+    Ok(())
+}
+
 /// Focus a running window returned by `list_windows()`.
 pub fn focus_window(win: &WindowEntry) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
     match win.backend {
-        WindowBackend::Umbriel => {
-            Command::new("umbriel")
-                .args(["msg", "window-focus", &win.id])
-                .status()?;
-            Ok(())
-        }
+        WindowBackend::Umbriel => run_focus("umbriel", &["msg", "window-focus", &win.id]),
         WindowBackend::Hyprland => {
-            Command::new("hyprctl")
-                .args(["dispatch", "focuswindow", &format!("address:{}", win.id)])
-                .status()?;
-            Ok(())
+            let target = format!("address:{}", win.id);
+            run_focus("hyprctl", &["dispatch", "focuswindow", &target])
         }
         WindowBackend::Sway => {
-            Command::new("swaymsg")
-                .arg(format!("[con_id={}] focus", win.id))
-                .status()?;
-            Ok(())
+            let target = format!("[con_id={}] focus", win.id);
+            run_focus("swaymsg", &[&target])
         }
         WindowBackend::Niri => {
-            Command::new("niri")
-                .args(["msg", "action", "focus-window", "--id", &win.id])
-                .status()?;
-            Ok(())
+            run_focus("niri", &["msg", "action", "focus-window", "--id", &win.id])
         }
-        WindowBackend::X11 => {
-            Command::new("wmctrl").args(["-ia", &win.id]).status()?;
-            Ok(())
-        }
+        WindowBackend::X11 => run_focus("wmctrl", &["-ia", &win.id]),
         WindowBackend::Windows => focus_window_win32(&win.id),
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    match win.backend {
+        WindowBackend::Windows => focus_window_win32(&win.id),
+        _ => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "window backend unsupported on this OS",
+        )),
     }
 }
 
@@ -342,14 +357,37 @@ fn run_stdout(program: &str, args: &[&str]) -> Option<String> {
 #[cfg(target_os = "windows")]
 fn list_windows_win32() -> Vec<WindowEntry> {
     use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible,
+        EnumWindows, GWL_EXSTYLE, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW,
+        GetWindowThreadProcessId, IsWindowVisible, WS_EX_TOOLWINDOW,
     };
     use windows::core::BOOL;
 
     unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         unsafe {
             if !IsWindowVisible(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            if ex_style & WS_EX_TOOLWINDOW.0 != 0 {
+                return BOOL(1);
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == std::process::id() {
+                return BOOL(1);
+            }
+            let mut cloaked = 0u32;
+            if DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&mut cloaked as *mut u32).cast(),
+                core::mem::size_of::<u32>() as u32,
+            )
+            .is_ok()
+                && cloaked != 0
+            {
                 return BOOL(1);
             }
             let len = GetWindowTextLengthW(hwnd);
@@ -386,15 +424,27 @@ fn list_windows_win32() -> Vec<WindowEntry> {
 #[cfg(target_os = "windows")]
 fn focus_window_win32(id: &str) -> io::Result<()> {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{SW_RESTORE, SetForegroundWindow, ShowWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsIconic, IsWindow, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    };
 
     let raw = id
         .parse::<isize>()
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid window handle"))?;
     let hwnd = HWND(raw as *mut core::ffi::c_void);
     unsafe {
-        let _ = ShowWindow(hwnd, SW_RESTORE);
-        let _ = SetForegroundWindow(hwnd);
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "window no longer exists",
+            ));
+        }
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        if !SetForegroundWindow(hwnd).as_bool() {
+            return Err(io::Error::other("failed to bring window to foreground"));
+        }
     }
     Ok(())
 }

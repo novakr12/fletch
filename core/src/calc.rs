@@ -475,8 +475,9 @@ fn eval_unit_conversion(input: &str) -> Option<InstantResult> {
             (*num, *from, *to)
         }
         [num_from, kw, to] if kw.eq_ignore_ascii_case("to") || kw.eq_ignore_ascii_case("in") => {
-            let split = num_from
-                .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+'))?;
+            let split = num_from.find(|c: char| {
+                !(c.is_ascii_digit() || c == '.' || c == ',' || c == '-' || c == '+')
+            })?;
             if split == 0 {
                 return None;
             }
@@ -486,6 +487,9 @@ fn eval_unit_conversion(input: &str) -> Option<InstantResult> {
     };
 
     let value = num_str.replace(',', "").parse::<f64>().ok()?;
+    if !value.is_finite() {
+        return None;
+    }
     let from = lookup_unit(from_str)?;
     let to = lookup_unit(to_str)?;
     if from.category != to.category {
@@ -497,6 +501,9 @@ fn eval_unit_conversion(input: &str) -> Option<InstantResult> {
     } else {
         value * from.to_base / to.to_base
     };
+    if !converted.is_finite() {
+        return None;
+    }
 
     let num_fmt = format_number(converted);
     Some(InstantResult {
@@ -517,6 +524,9 @@ fn eval_percentage(input: &str) -> Option<InstantResult> {
         let pct = left.trim().parse::<f64>().ok()?;
         let base = parse_math_value(right.trim())?;
         let val = (pct / 100.0) * base;
+        if !pct.is_finite() || !base.is_finite() || !val.is_finite() {
+            return None;
+        }
         let out = format_number(val);
         return Some(InstantResult {
             display: out.clone(),
@@ -532,6 +542,9 @@ fn eval_percentage(input: &str) -> Option<InstantResult> {
             (parse_math_value(left.trim()), pct_str.trim().parse::<f64>())
     {
         let val = base * (1.0 + pct / 100.0);
+        if !pct.is_finite() || !base.is_finite() || !val.is_finite() {
+            return None;
+        }
         let out = format_number(val);
         return Some(InstantResult {
             display: out.clone(),
@@ -547,6 +560,9 @@ fn eval_percentage(input: &str) -> Option<InstantResult> {
             (parse_math_value(left.trim()), pct_str.trim().parse::<f64>())
     {
         let val = base * (1.0 - pct / 100.0);
+        if !pct.is_finite() || !base.is_finite() || !val.is_finite() {
+            return None;
+        }
         let out = format_number(val);
         return Some(InstantResult {
             display: out.clone(),
@@ -584,47 +600,48 @@ fn tokenize(input: &str) -> Option<Vec<Token>> {
     let mut i = 0usize;
 
     while i < bytes.len() {
-        let ch = bytes[i] as char;
-        if ch.is_ascii_whitespace() {
-            i += 1;
+        let ch = input[i..].chars().next()?;
+        let ch_len = ch.len_utf8();
+        if ch.is_whitespace() {
+            i += ch_len;
             continue;
         }
         match ch {
             '+' => {
                 tokens.push(Token::Plus);
-                i += 1;
+                i += ch_len;
             }
             '-' => {
                 tokens.push(Token::Minus);
-                i += 1;
+                i += ch_len;
             }
             '*' | '×' => {
                 tokens.push(Token::Star);
-                i += 1;
+                i += ch_len;
             }
             '/' | '÷' => {
                 tokens.push(Token::Slash);
-                i += 1;
+                i += ch_len;
             }
             '%' => {
                 tokens.push(Token::Percent);
-                i += 1;
+                i += ch_len;
             }
             '^' => {
                 tokens.push(Token::Caret);
-                i += 1;
+                i += ch_len;
             }
             '(' => {
                 tokens.push(Token::LParen);
-                i += 1;
+                i += ch_len;
             }
             ')' => {
                 tokens.push(Token::RParen);
-                i += 1;
+                i += ch_len;
             }
             ',' => {
                 tokens.push(Token::Comma);
-                i += 1;
+                i += ch_len;
             }
             '0' if i + 2 <= bytes.len()
                 && matches!(bytes[i + 1] as char, 'x' | 'X' | 'b' | 'B' | 'o' | 'O') =>
@@ -933,6 +950,9 @@ mod tests {
         assert_eq!(evaluate("0o77").expect("oct").display, "63");
         assert_eq!(evaluate("10 % 3").expect("mod").display, "1");
         assert_eq!(evaluate("0.1 + 0.2").expect("float clean").display, "0.3");
+        assert_eq!(evaluate("2 × 3").expect("utf8 mul").display, "6");
+        assert_eq!(evaluate("6 ÷ 2").expect("utf8 div").display, "3");
+        assert!(evaluate("שלום").is_none());
         assert!(evaluate("1 / 0").is_none());
     }
 
@@ -948,11 +968,19 @@ mod tests {
         assert_eq!(evaluate("15% of 200").expect("pct of").display, "30");
         assert_eq!(evaluate("100 + 20%").expect("pct add").display, "120");
         assert_eq!(evaluate("100 - 25%").expect("pct sub").display, "75");
+        assert!(evaluate("100 + nan%").is_none());
+        assert!(evaluate("inf% of 100").is_none());
     }
 
     #[test]
     fn unit_conversions_cover_categories() {
         assert_eq!(evaluate("1 km to m").expect("len").display, "1000 m");
+        assert_eq!(
+            evaluate("1,000km to m").expect("comma len").display,
+            "1000000 m"
+        );
+        assert!(evaluate("nan c to f").is_none());
+        assert!(evaluate("inf km to m").is_none());
         assert_eq!(evaluate("100 c to f").expect("temp").display, "212 °F");
         assert_eq!(evaluate("32 f in c").expect("temp2").display, "0 °C");
         assert_eq!(evaluate("1 gib to mib").expect("data").display, "1024 MiB");

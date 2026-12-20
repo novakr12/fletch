@@ -1,6 +1,7 @@
 use crate::config::WebBang;
 use std::io;
-use std::process::{Command, Stdio};
+#[cfg(not(target_os = "windows"))]
+use std::process::Command;
 use url::{Url, form_urlencoded};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,9 +73,9 @@ fn encode_query(query: &str) -> String {
 fn origin_url(template: &str) -> String {
     let sample = template.replace("{query}", "");
     if let Ok(parsed) = Url::parse(&sample)
-        && let Some(host) = parsed.host_str()
+        && parsed.host_str().is_some()
     {
-        return format!("{}://{host}/", parsed.scheme());
+        return format!("{}/", parsed.origin().ascii_serialization());
     }
     sample
 }
@@ -129,7 +130,9 @@ pub fn match_direct_url(input: &str) -> Option<String> {
         return None;
     }
 
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    if (trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://"))
+        || (trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://"))
+    {
         let parsed = Url::parse(trimmed).ok()?;
         return matches!(parsed.scheme(), "http" | "https").then(|| parsed.to_string());
     }
@@ -169,35 +172,21 @@ pub fn open_url(raw: &str) -> io::Result<()> {
 
     #[cfg(target_os = "windows")]
     {
-        Command::new("cmd")
-            .args(["/C", "start", "", &safe_url])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        Ok(())
+        crate::shell_execute_open(std::ffi::OsStr::new(&safe_url))
     }
 
     #[cfg(target_os = "macos")]
     {
-        Command::new("open")
-            .arg(&safe_url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        Ok(())
+        let mut cmd = Command::new("open");
+        cmd.arg(&safe_url);
+        crate::spawn_detached(cmd)
     }
 
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
-        Command::new("xdg-open")
-            .arg(&safe_url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        Ok(())
+        let mut cmd = Command::new("xdg-open");
+        cmd.arg(&safe_url);
+        crate::spawn_detached(cmd)
     }
 }
 
@@ -237,6 +226,19 @@ mod tests {
         assert_eq!(
             match_direct_url("https://github.com/iced-rs/iced"),
             Some("https://github.com/iced-rs/iced".to_string())
+        );
+        assert_eq!(
+            match_direct_url("HTTPS://example.com/path"),
+            Some("https://example.com/path".to_string())
+        );
+        let port_bang = vec![WebBang {
+            trigger: "!loc".to_string(),
+            name: "Local".to_string(),
+            url_template: "http://localhost:8080/search?q={query}".to_string(),
+        }];
+        assert_eq!(
+            match_bang("!loc", &port_bang).expect("port bang").url,
+            "http://localhost:8080/"
         );
         assert!(match_direct_url("notes.md").is_some());
         assert!(match_direct_url("file:///etc/passwd").is_none());

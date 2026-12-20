@@ -35,7 +35,13 @@ impl FrecencyStore {
         let Ok(raw) = fs::read_to_string(path) else {
             return Self::default();
         };
-        serde_json::from_str(&raw).unwrap_or_default()
+        match serde_json::from_str(&raw) {
+            Ok(store) => store,
+            Err(_) => {
+                crate::backup_corrupt_file(path);
+                Self::default()
+            }
+        }
     }
 
     pub fn save(&self) -> io::Result<()> {
@@ -59,9 +65,13 @@ impl FrecencyStore {
         entry.count = entry.count.saturating_add(1);
         entry.last_used = entry.last_used.max(now_secs);
 
-        if self.entries.len() > MAX_ENTRIES {
+        if self.entries.len() > MAX_ENTRIES + 200 {
             self.trim_at(now_secs, MAX_ENTRIES);
         }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 
     pub fn score(&self, id: &str) -> f64 {
@@ -95,7 +105,7 @@ impl FrecencyStore {
             .iter()
             .map(|(k, v)| (k.clone(), Self::entry_score(*v, now_secs)))
             .collect();
-        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.select_nth_unstable_by(keep, |a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         for (key, _) in ranked.into_iter().skip(keep) {
             self.entries.remove(&key);
         }
@@ -142,7 +152,7 @@ mod tests {
         let mut store = FrecencyStore::default();
         let t0 = 1_700_000_000;
         store.record_at("app:old", t0);
-        for i in 0..MAX_ENTRIES {
+        for i in 0..MAX_ENTRIES + 200 {
             store.record_at(&format!("app:{i}"), t0 + 100_000);
         }
         assert_eq!(store.entries.len(), MAX_ENTRIES);

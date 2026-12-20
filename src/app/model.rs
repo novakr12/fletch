@@ -151,24 +151,66 @@ impl SearchItem {
 #[derive(Debug, Clone)]
 pub struct RankedItem {
     pub item: SearchItem,
-    pub score: f64,
     pub indices: Vec<usize>,
 }
 
-/// Detect quick prefix shortcuts (`w `, `f `, `s `, `cb `).
-/// Returns `(effective_filter, stripped_query, show_clipboard_view)`.
-pub fn parse_prefixed_query(raw: &str, active: SearchFilter) -> (SearchFilter, &str, bool) {
+/// Detect quick prefix shortcuts (`w `, `f `, `s `).
+pub fn parse_prefixed_query(raw: &str, active: SearchFilter) -> (SearchFilter, &str) {
     if let Some(rest) = raw.strip_prefix("w ") {
-        (SearchFilter::Windows, rest, false)
+        (SearchFilter::Windows, rest)
     } else if let Some(rest) = raw.strip_prefix("f ") {
-        (SearchFilter::Files, rest, false)
+        (SearchFilter::Files, rest)
     } else if let Some(rest) = raw.strip_prefix("s ") {
-        (SearchFilter::Scripts, rest, false)
-    } else if let Some(rest) = raw.strip_prefix("cb ") {
-        (active, rest, true)
+        (SearchFilter::Scripts, rest)
     } else {
-        (active, raw, false)
+        (active, raw)
     }
+}
+
+fn cmp_ascii_or_unicode_ci(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        for (ba, bb) in a.bytes().zip(b.bytes()) {
+            let ord = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        a.len().cmp(&b.len())
+    } else {
+        a.chars()
+            .flat_map(char::to_lowercase)
+            .cmp(b.chars().flat_map(char::to_lowercase))
+    }
+}
+
+enum CandidateRef<'a> {
+    App(usize, &'a str),
+    Window(usize, &'a str),
+    OpenMode(PaletteMode, &'static str, &'static str),
+    System(usize, &'a str),
+    Snippet(usize, &'a str),
+    Script(usize, &'a str),
+    File(usize, &'a str),
+}
+
+impl CandidateRef<'_> {
+    fn title(&self) -> &str {
+        match self {
+            Self::App(_, t)
+            | Self::Window(_, t)
+            | Self::OpenMode(_, t, _)
+            | Self::System(_, t)
+            | Self::Snippet(_, t)
+            | Self::Script(_, t)
+            | Self::File(_, t) => t,
+        }
+    }
+}
+
+struct ScoredCandidate<'a> {
+    cref: CandidateRef<'a>,
+    score: f64,
+    indices: Vec<usize>,
 }
 
 fn frecency_bonus(frec: f64, query_empty: bool, title_matched: bool, weight: f64) -> f64 {
@@ -202,20 +244,27 @@ pub fn rank_results(
     if max_results == 0 {
         return Vec::new();
     }
-    let (filter, query, _) = parse_prefixed_query(raw_query, active_filter);
+    let (filter, query) = parse_prefixed_query(raw_query, active_filter);
     let q = query.trim();
-    let mut out = Vec::new();
+    let prepared = fuzzy::PreparedQuery::new(q);
+    let query_empty = prepared.is_empty();
+    let frec_empty = frecency.is_empty();
+    let mut candidates: Vec<ScoredCandidate<'_>> = Vec::new();
 
     if matches!(filter, SearchFilter::All | SearchFilter::Apps) {
-        for app in apps {
+        let boost = if query_empty { 10.0 } else { 14.0 };
+        for (idx, app) in apps.iter().enumerate() {
             let kw: Vec<&str> = app.keywords.iter().map(String::as_str).collect();
-            if let Some(m) = fuzzy::score_fields(q, &app.name, &app.comment, &kw) {
-                let frec = frecency.score(&format!("app:{}", app.id));
-                let boost = if q.is_empty() { 10.0 } else { 14.0 };
-                out.push(RankedItem {
-                    item: SearchItem::App(app.clone()),
+            if let Some(m) = prepared.score_fields(&app.name, &app.comment, &kw) {
+                let frec = if frec_empty {
+                    0.0
+                } else {
+                    frecency.score(&format!("app:{}", app.id))
+                };
+                candidates.push(ScoredCandidate {
+                    cref: CandidateRef::App(idx, &app.name),
                     score: m.score as f64
-                        + frecency_bonus(frec, q.is_empty(), !m.indices.is_empty(), 16.0)
+                        + frecency_bonus(frec, query_empty, !m.indices.is_empty(), 16.0)
                         + boost,
                     indices: m.indices,
                 });
@@ -224,15 +273,15 @@ pub fn rank_results(
     }
 
     if matches!(filter, SearchFilter::All | SearchFilter::Windows) {
-        for win in windows {
-            if let Some(m) = fuzzy::score_fields(q, &win.title, &win.app_class, &[]) {
-                let boost = if filter == SearchFilter::Windows {
-                    20.0
-                } else {
-                    6.0
-                };
-                out.push(RankedItem {
-                    item: SearchItem::Window(win.clone()),
+        let boost = if filter == SearchFilter::Windows {
+            20.0
+        } else {
+            6.0
+        };
+        for (idx, win) in windows.iter().enumerate() {
+            if let Some(m) = prepared.score_fields(&win.title, &win.app_class, &[]) {
+                candidates.push(ScoredCandidate {
+                    cref: CandidateRef::Window(idx, &win.title),
                     score: m.score as f64 + boost,
                     indices: m.indices,
                 });
@@ -240,66 +289,80 @@ pub fn rank_results(
         }
     }
 
-    if filter == SearchFilter::All {
-        let cb_subtitle = if clipboard_count == 1 {
+    let cb_subtitle = if filter == SearchFilter::All {
+        if clipboard_count == 1 {
             "1 saved item  ·  Alt+V to jump anytime".to_string()
         } else {
             format!("{clipboard_count} saved items  ·  Alt+V to jump anytime")
-        };
-        let mode_entries = [
+        }
+    } else {
+        String::new()
+    };
+
+    if filter == SearchFilter::All {
+        let mode_entries: [(&'static str, &str, &[&str], PaletteMode, f64); 2] = [
             (
                 "Clipboard History",
-                cb_subtitle,
-                &["clipboard", "paste", "history", "cb"][..],
+                cb_subtitle.as_str(),
+                &["clipboard", "paste", "history", "cb"],
                 PaletteMode::Clipboard,
-                if q.is_empty() { 11.0 } else { 8.5 },
+                if query_empty { 11.0 } else { 8.5 },
             ),
             (
                 "Settings",
-                "Configure theme, accent, behavior & reload index".to_string(),
-                &["settings", "preferences", "config", "theme"][..],
+                "Configure theme, accent, behavior & reload index",
+                &["settings", "preferences", "config", "theme"],
                 PaletteMode::Settings,
-                if q.is_empty() { 2.0 } else { 8.0 },
+                if query_empty { 2.0 } else { 8.0 },
             ),
         ];
         for (title, subtitle, keywords, target, boost) in mode_entries {
-            if let Some(m) = fuzzy::score_fields(q, title, &subtitle, keywords) {
-                out.push(RankedItem {
-                    item: SearchItem::OpenMode {
-                        title: title.to_string(),
-                        subtitle,
-                        target,
-                    },
+            if let Some(m) = prepared.score_fields(title, subtitle, keywords) {
+                let owned_sub = if target == PaletteMode::Clipboard {
+                    ""
+                } else {
+                    "Configure theme, accent, behavior & reload index"
+                };
+                candidates.push(ScoredCandidate {
+                    cref: CandidateRef::OpenMode(target, title, owned_sub),
                     score: m.score as f64 + boost,
                     indices: m.indices,
                 });
             }
         }
 
-        for cmd in system_commands {
+        let sys_boost = if query_empty { 4.0 } else { 10.0 };
+        for (idx, cmd) in system_commands.iter().enumerate() {
             let kw: Vec<&str> = cmd.keywords.iter().map(String::as_str).collect();
-            if let Some(m) = fuzzy::score_fields(q, &cmd.name, &cmd.subtitle, &kw) {
-                let frec = frecency.score(&cmd.id);
-                let boost = if q.is_empty() { 4.0 } else { 10.0 };
-                out.push(RankedItem {
-                    item: SearchItem::System(cmd.clone()),
+            if let Some(m) = prepared.score_fields(&cmd.name, &cmd.subtitle, &kw) {
+                let frec = if frec_empty {
+                    0.0
+                } else {
+                    frecency.score(&cmd.id)
+                };
+                candidates.push(ScoredCandidate {
+                    cref: CandidateRef::System(idx, &cmd.name),
                     score: m.score as f64
-                        + frecency_bonus(frec, q.is_empty(), !m.indices.is_empty(), 16.0)
-                        + boost,
+                        + frecency_bonus(frec, query_empty, !m.indices.is_empty(), 16.0)
+                        + sys_boost,
                     indices: m.indices,
                 });
             }
         }
 
-        for snip in snippets {
-            if let Some(m) = fuzzy::score_fields(q, &snip.name, &snip.trigger, &[&snip.content]) {
-                let frec = frecency.score(&format!("snip:{}", snip.trigger));
-                let boost = if q.is_empty() { 1.0 } else { 9.0 };
-                out.push(RankedItem {
-                    item: SearchItem::Snippet(snip.clone()),
+        let snip_boost = if query_empty { 1.0 } else { 9.0 };
+        for (idx, snip) in snippets.iter().enumerate() {
+            if let Some(m) = prepared.score_fields(&snip.name, &snip.trigger, &[&snip.content]) {
+                let frec = if frec_empty {
+                    0.0
+                } else {
+                    frecency.score(&format!("snip:{}", snip.trigger))
+                };
+                candidates.push(ScoredCandidate {
+                    cref: CandidateRef::Snippet(idx, &snip.name),
                     score: m.score as f64
-                        + frecency_bonus(frec, q.is_empty(), !m.indices.is_empty(), 14.0)
-                        + boost,
+                        + frecency_bonus(frec, query_empty, !m.indices.is_empty(), 14.0)
+                        + snip_boost,
                     indices: m.indices,
                 });
             }
@@ -307,18 +370,22 @@ pub fn rank_results(
     }
 
     if matches!(filter, SearchFilter::All | SearchFilter::Scripts) {
-        for script in scripts {
-            if let Some(m) = fuzzy::score_fields(q, &script.title, &script.description, &[]) {
-                let frec = frecency.score(&script.id);
-                let boost = if filter == SearchFilter::Scripts {
-                    18.0
+        let boost = if filter == SearchFilter::Scripts {
+            18.0
+        } else {
+            8.0
+        };
+        for (idx, script) in scripts.iter().enumerate() {
+            if let Some(m) = prepared.score_fields(&script.title, &script.description, &[]) {
+                let frec = if frec_empty {
+                    0.0
                 } else {
-                    8.0
+                    frecency.score(&script.id)
                 };
-                out.push(RankedItem {
-                    item: SearchItem::Script(script.clone()),
+                candidates.push(ScoredCandidate {
+                    cref: CandidateRef::Script(idx, &script.title),
                     score: m.score as f64
-                        + frecency_bonus(frec, q.is_empty(), !m.indices.is_empty(), 16.0)
+                        + frecency_bonus(frec, query_empty, !m.indices.is_empty(), 16.0)
                         + boost,
                     indices: m.indices,
                 });
@@ -326,22 +393,25 @@ pub fn rank_results(
         }
     }
 
-    // Avoid flooding empty All view with thousands of files; show files when querying or filtered.
     let include_files =
         filter == SearchFilter::Files || (filter == SearchFilter::All && q.len() >= 2);
     if include_files {
-        for file in files {
-            if let Some(m) = fuzzy::score_fields(q, &file.name, &file.parent_display, &[]) {
-                let frec = frecency.score(&format!("file:{}", file.path.display()));
-                let boost = if filter == SearchFilter::Files {
-                    16.0
+        let boost = if filter == SearchFilter::Files {
+            16.0
+        } else {
+            -4.0
+        };
+        for (idx, file) in files.iter().enumerate() {
+            if let Some(m) = prepared.score_fields(&file.name, &file.parent_display, &[]) {
+                let frec = if frec_empty {
+                    0.0
                 } else {
-                    -4.0
+                    frecency.score(&format!("file:{}", file.path.display()))
                 };
-                out.push(RankedItem {
-                    item: SearchItem::File(file.clone()),
+                candidates.push(ScoredCandidate {
+                    cref: CandidateRef::File(idx, &file.name),
                     score: m.score as f64
-                        + frecency_bonus(frec, q.is_empty(), !m.indices.is_empty(), 12.0)
+                        + frecency_bonus(frec, query_empty, !m.indices.is_empty(), 12.0)
                         + boost,
                     indices: m.indices,
                 });
@@ -349,16 +419,43 @@ pub fn rank_results(
         }
     }
 
-    out.sort_by(|a, b| {
-        b.score.total_cmp(&a.score).then_with(|| {
-            a.item
-                .title()
-                .to_lowercase()
-                .cmp(&b.item.title().to_lowercase())
+    let cmp = |a: &ScoredCandidate<'_>, b: &ScoredCandidate<'_>| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| cmp_ascii_or_unicode_ci(a.cref.title(), b.cref.title()))
+    };
+    if candidates.len() > max_results {
+        candidates.select_nth_unstable_by(max_results, cmp);
+        candidates.truncate(max_results);
+    }
+    candidates.sort_by(cmp);
+
+    candidates
+        .into_iter()
+        .map(|c| {
+            let item = match c.cref {
+                CandidateRef::App(i, _) => SearchItem::App(apps[i].clone()),
+                CandidateRef::Window(i, _) => SearchItem::Window(windows[i].clone()),
+                CandidateRef::OpenMode(target, title, static_sub) => SearchItem::OpenMode {
+                    title: title.to_string(),
+                    subtitle: if target == PaletteMode::Clipboard {
+                        cb_subtitle.clone()
+                    } else {
+                        static_sub.to_string()
+                    },
+                    target,
+                },
+                CandidateRef::System(i, _) => SearchItem::System(system_commands[i].clone()),
+                CandidateRef::Snippet(i, _) => SearchItem::Snippet(snippets[i].clone()),
+                CandidateRef::Script(i, _) => SearchItem::Script(scripts[i].clone()),
+                CandidateRef::File(i, _) => SearchItem::File(files[i].clone()),
+            };
+            RankedItem {
+                item,
+                indices: c.indices,
+            }
         })
-    });
-    out.truncate(max_results);
-    out
+        .collect()
 }
 
 #[cfg(test)]
@@ -385,19 +482,15 @@ mod tests {
     fn prefix_filters_switch_scope() {
         assert_eq!(
             parse_prefixed_query("w code", SearchFilter::All),
-            (SearchFilter::Windows, "code", false)
+            (SearchFilter::Windows, "code")
         );
         assert_eq!(
             parse_prefixed_query("f notes", SearchFilter::All),
-            (SearchFilter::Files, "notes", false)
+            (SearchFilter::Files, "notes")
         );
         assert_eq!(
             parse_prefixed_query("s greet", SearchFilter::All),
-            (SearchFilter::Scripts, "greet", false)
-        );
-        assert_eq!(
-            parse_prefixed_query("cb hello", SearchFilter::All),
-            (SearchFilter::All, "hello", true)
+            (SearchFilter::Scripts, "greet")
         );
     }
 
