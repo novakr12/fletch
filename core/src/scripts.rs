@@ -587,17 +587,16 @@ fn is_auto_script_file(path: &Path) -> bool {
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "sh" | "py" | "js" | "ps1"));
-    if has_script_ext {
-        return true;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = fs::metadata(path) {
-            return meta.permissions().mode() & 0o111 != 0;
-        }
+        has_script_ext
+            || fs::metadata(path).is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0)
     }
-    false
+    #[cfg(not(unix))]
+    {
+        has_script_ext
+    }
 }
 
 /// Discover user script commands in a given directory.

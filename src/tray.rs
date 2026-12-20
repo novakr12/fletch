@@ -147,7 +147,7 @@ pub fn start(tx: UnboundedSender<TrayEvent>) {
         };
 
         let tx_menu = tx.clone();
-        MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
+        MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |ev: MenuEvent| {
             let mapped = match ev.id().0.as_str() {
                 "toggle" => Some(TrayEvent::Toggle),
                 "clipboard" => Some(TrayEvent::OpenClipboard),
@@ -159,7 +159,7 @@ pub fn start(tx: UnboundedSender<TrayEvent>) {
             if let Some(e) = mapped {
                 let _ = tx_menu.send(e);
             }
-        }));
+        })));
 
         TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| {
             if let TrayIconEvent::Click {
