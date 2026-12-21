@@ -348,7 +348,16 @@ pub(super) fn view_script_run_drawer<'a>(
         lines_col.into()
     };
 
-    let log_scroll = scrollable(container(log_content).padding([8, 10]).width(Fill))
+    let log_surface = container(
+        container(log_content)
+            .padding([6, 6])
+            .width(Fill)
+            .style(theme::log_surface(palette)),
+    )
+    .padding([2, 4])
+    .width(Fill);
+
+    let log_scroll = scrollable(log_surface)
         .id(app.script_log_scroll_id.clone())
         .height(Fill)
         .width(Fill)

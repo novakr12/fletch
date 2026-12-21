@@ -212,6 +212,19 @@ pub fn preview_panel(palette: Palette) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
+pub fn log_surface(palette: Palette) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(palette.panel_bg)),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: Radius::from(6.0),
+        },
+        text_color: Some(palette.text),
+        ..Default::default()
+    }
+}
+
 pub fn badge_chip(palette: Palette) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(Background::Color(palette.badge_bg)),
