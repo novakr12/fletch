@@ -29,7 +29,7 @@ use iced::widget::{
 };
 use iced::{Element, Subscription, Task, Theme, stream, window};
 use model::{PaletteMode, RankedItem, SearchFilter, SearchItem, rank_results};
-use scroll::reconcile_results_scrolled;
+use scroll::{reconcile_results_scrolled, reconcile_script_log_scrolled};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -54,7 +54,6 @@ pub struct ScriptRunState {
     pub run_id: u64,
     pub title: String,
     pub terminal: TerminalBuffer,
-    pub rendered_output: String,
     pub running: bool,
     pub interactive: bool,
     pub input: String,
@@ -63,19 +62,25 @@ pub struct ScriptRunState {
     pub success: Option<bool>,
     pub error: Option<String>,
     pub cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    pub follow_output: bool,
+    pub has_unseen_output: bool,
+    pub log_offset_y: f32,
+    pub log_content_h: f32,
+    pub log_snap_pending: bool,
 }
 
 impl ScriptRunState {
-    fn refresh_rendered_output(&mut self) {
-        self.rendered_output = self.terminal.join_lines();
+    pub fn format_full_output(&self) -> String {
+        let mut out = self.terminal.join_lines();
         if let Some(err) = &self.error {
-            if !self.rendered_output.is_empty() {
-                self.rendered_output.push('\n');
+            if !out.is_empty() {
+                out.push('\n');
             }
-            self.rendered_output.push('[');
-            self.rendered_output.push_str(err);
-            self.rendered_output.push(']');
+            out.push('[');
+            out.push_str(err);
+            out.push(']');
         }
+        out
     }
 }
 
@@ -158,6 +163,12 @@ pub enum Message {
         offset_y: f32,
         viewport_h: f32,
     },
+    ScriptLogScrolled {
+        offset_y: f32,
+        viewport_h: f32,
+        content_h: f32,
+    },
+    FollowScriptOutput,
     ScriptArgChanged(String),
     ScriptArgSubmit,
     OpenAddScript,
@@ -953,37 +964,54 @@ impl App {
                 TrayEvent::Quit => self.quit_app(),
             },
             Message::External(ExternalEvent::Script(run_id, ev)) => {
-                let Some(run) = self.script_run.as_mut().filter(|r| r.run_id == run_id) else {
-                    return Task::none();
-                };
-                match ev {
-                    ScriptEvent::Output(chunk) => {
-                        run.terminal.push_str(&chunk);
-                        if run.interactive
-                            && run
-                                .terminal
-                                .current_line()
-                                .is_some_and(scripts::looks_like_password_prompt)
-                        {
-                            run.mask_input = true;
+                let mut should_snap = false;
+                let mut was_interactive_finish = false;
+                {
+                    let Some(run) = self.script_run.as_mut().filter(|r| r.run_id == run_id) else {
+                        return Task::none();
+                    };
+                    match ev {
+                        ScriptEvent::Output(chunk) => {
+                            run.terminal.push_str(&chunk);
+                            if run.interactive
+                                && run
+                                    .terminal
+                                    .current_line()
+                                    .is_some_and(scripts::looks_like_password_prompt)
+                            {
+                                run.mask_input = true;
+                            }
+                            if !run.follow_output {
+                                run.has_unseen_output = true;
+                            }
                         }
-                        run.refresh_rendered_output();
+                        ScriptEvent::Finished { success, error } => {
+                            was_interactive_finish = run.interactive;
+                            let had_error = error.is_some();
+                            run.running = false;
+                            run.stdin = None;
+                            run.mask_input = false;
+                            run.success = Some(success);
+                            run.error = error;
+                            run.cancel = None;
+                            if !run.follow_output && had_error {
+                                run.has_unseen_output = true;
+                            }
+                        }
                     }
-                    ScriptEvent::Finished { success, error } => {
-                        let was_interactive = run.interactive;
-                        run.running = false;
-                        run.stdin = None;
-                        run.mask_input = false;
-                        run.success = Some(success);
-                        run.error = error;
-                        run.cancel = None;
-                        run.refresh_rendered_output();
-                        if was_interactive {
-                            self.reset_scroll_state();
-                        }
+                    if run.follow_output {
+                        run.log_snap_pending = true;
+                        should_snap = true;
                     }
                 }
-                operation::snap_to(self.script_log_scroll_id.clone(), RelativeOffset::END)
+                if was_interactive_finish {
+                    self.reset_scroll_state();
+                }
+                if should_snap {
+                    operation::snap_to(self.script_log_scroll_id.clone(), RelativeOffset::END)
+                } else {
+                    Task::none()
+                }
             }
             Message::WindowOpened(id) => {
                 if self.window_id != Some(id) {
@@ -1110,6 +1138,41 @@ impl App {
                     viewport_h,
                 ) {
                     let _ = self.sync_selection_target(false);
+                }
+                Task::none()
+            }
+            Message::ScriptLogScrolled {
+                offset_y,
+                viewport_h,
+                content_h,
+            } => {
+                let should_snap = self.script_run.as_mut().is_some_and(|run| {
+                    reconcile_script_log_scrolled(
+                        &mut run.follow_output,
+                        &mut run.has_unseen_output,
+                        &mut run.log_offset_y,
+                        &mut run.log_content_h,
+                        &mut run.log_snap_pending,
+                        offset_y,
+                        viewport_h,
+                        content_h,
+                    )
+                });
+                if should_snap {
+                    operation::snap_to(self.script_log_scroll_id.clone(), RelativeOffset::END)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::FollowScriptOutput => {
+                if let Some(run) = self.script_run.as_mut() {
+                    run.follow_output = true;
+                    run.has_unseen_output = false;
+                    run.log_snap_pending = true;
+                    return operation::snap_to(
+                        self.script_log_scroll_id.clone(),
+                        RelativeOffset::END,
+                    );
                 }
                 Task::none()
             }
@@ -1397,11 +1460,7 @@ impl App {
                 let Some(run) = &self.script_run else {
                     return Task::none();
                 };
-                let output = if run.rendered_output.is_empty() {
-                    run.terminal.join_lines()
-                } else {
-                    run.rendered_output.clone()
-                };
+                let output = run.format_full_output();
                 let label = format!("Copied {} output", run.title);
                 self.copy_and_toast(output, label, false)
             }
@@ -1614,7 +1673,13 @@ impl App {
                     payload.push(b'\n');
                     let _ = tx.send(payload);
                     run.mask_input = false;
-                    return operation::focus(self.script_stdin_id.clone());
+                    run.follow_output = true;
+                    run.has_unseen_output = false;
+                    run.log_snap_pending = true;
+                    return Task::batch([
+                        operation::snap_to(self.script_log_scroll_id.clone(), RelativeOffset::END),
+                        operation::focus(self.script_stdin_id.clone()),
+                    ]);
                 }
                 Task::none()
             }

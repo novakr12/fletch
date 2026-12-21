@@ -3,7 +3,8 @@ use crate::app::{App, Message, ScriptRunState};
 use crate::theme::{self, Palette};
 use fletch_core::scripts::ScriptMode;
 use iced::font::{self, Font};
-use iced::widget::{button, column, container, row, scrollable, space, text, text_input};
+use iced::widget::text::Wrapping;
+use iced::widget::{Column, button, column, container, row, scrollable, space, text, text_input};
 use iced::{Alignment, Element, Fill, Padding};
 use std::path::Path;
 
@@ -262,6 +263,25 @@ pub(super) fn view_script_run_drawer<'a>(
     .spacing(8)
     .align_y(Alignment::Center);
 
+    if !run.follow_output {
+        let (follow_label, follow_style) = if run.has_unseen_output {
+            ("↓ New output", true)
+        } else if run.running {
+            ("↓ Follow", false)
+        } else {
+            ("↓ Bottom", false)
+        };
+        let follow_btn = button(text(follow_label).size(11))
+            .padding([3, 9])
+            .on_press(Message::FollowScriptOutput);
+        let follow_btn = if follow_style {
+            follow_btn.style(theme::accent_button(palette))
+        } else {
+            follow_btn.style(theme::subtle_button(palette))
+        };
+        header = header.push(follow_btn);
+    }
+
     if run.running {
         header = header.push(
             button(text("Stop").size(11))
@@ -285,33 +305,59 @@ pub(super) fn view_script_run_drawer<'a>(
     );
 
     let term_empty = run.terminal.is_empty();
-    let display_text: &str = if term_empty {
-        if let Some(err) = &run.error {
-            err.as_str()
+    let log_content: Element<'a, Message> = if term_empty {
+        let (placeholder, color) = if let Some(err) = &run.error {
+            (err.as_str(), palette.danger)
         } else if run.running {
-            "Starting script…"
+            ("Starting script…", palette.muted)
         } else {
-            "(no output)"
-        }
+            ("(no output)", palette.muted)
+        };
+        text(placeholder)
+            .size(11.5)
+            .font(Font::MONOSPACE)
+            .color(color)
+            .wrapping(Wrapping::WordOrGlyph)
+            .width(Fill)
+            .into()
     } else {
-        run.rendered_output.as_str()
+        let mut lines_col =
+            Column::with_capacity(run.terminal.len() + usize::from(run.error.is_some()))
+                .width(Fill);
+        for line in run.terminal.iter_lines() {
+            let line_text = if line.is_empty() { " " } else { line };
+            lines_col = lines_col.push(
+                text(line_text)
+                    .size(11.5)
+                    .font(Font::MONOSPACE)
+                    .color(palette.text)
+                    .wrapping(Wrapping::WordOrGlyph)
+                    .width(Fill),
+            );
+        }
+        if let Some(err) = &run.error {
+            lines_col = lines_col.push(
+                text(format!("[{err}]"))
+                    .size(11.5)
+                    .font(Font::MONOSPACE)
+                    .color(palette.danger)
+                    .wrapping(Wrapping::WordOrGlyph)
+                    .width(Fill),
+            );
+        }
+        lines_col.into()
     };
 
-    let log_scroll = scrollable(
-        container(text(display_text).size(11.5).font(Font::MONOSPACE).color(
-            if run.error.is_some() && term_empty {
-                palette.danger
-            } else {
-                palette.text
-            },
-        ))
-        .padding([8, 10])
-        .width(Fill),
-    )
-    .id(app.script_log_scroll_id.clone())
-    .height(Fill)
-    .width(Fill)
-    .style(theme::subtle_scrollable(palette));
+    let log_scroll = scrollable(container(log_content).padding([8, 10]).width(Fill))
+        .id(app.script_log_scroll_id.clone())
+        .height(Fill)
+        .width(Fill)
+        .on_scroll(|vp| Message::ScriptLogScrolled {
+            offset_y: vp.absolute_offset().y,
+            viewport_h: vp.bounds().height,
+            content_h: vp.content_bounds().height,
+        })
+        .style(theme::subtle_scrollable(palette));
 
     let mut drawer_col = column![
         container(header).padding(Padding::from([6, 10])),

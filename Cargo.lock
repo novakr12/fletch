@@ -850,7 +850,7 @@ dependencies = [
 
 [[package]]
 name = "fletch"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "fletch-core",
  "iced",
@@ -865,7 +865,7 @@ dependencies = [
 
 [[package]]
 name = "fletch-core"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "arboard",
  "dirs",

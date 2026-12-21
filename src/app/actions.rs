@@ -7,19 +7,23 @@ use fletch_core::apps;
 use fletch_core::bangs;
 use fletch_core::clipboard::{self, ClipboardKind};
 use fletch_core::files;
-use fletch_core::scripts::{self, ScriptCommand, ScriptMode, TerminalBuffer};
+use fletch_core::scripts::{self, ScriptCommand, ScriptEvent, ScriptMode, TerminalBuffer};
 use fletch_core::system::{self, SystemActionKind};
 use fletch_core::windows;
 use iced::Task;
 use iced::widget::operation;
+use iced::widget::scrollable::RelativeOffset;
 use std::fmt::Display;
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
 
 const CLIP_THUMB_W: u32 = 64;
 const CLIP_THUMB_H: u32 = 48;
 const CLIP_PREVIEW_W: u32 = 340;
 const CLIP_PREVIEW_H: u32 = 360;
+const SCRIPT_OUTPUT_COALESCE: Duration = Duration::from_millis(25);
+const SCRIPT_OUTPUT_MAX_COALESCE_BYTES: usize = 32 * 1024;
 
 fn save_lock(slot: &'static OnceLock<Arc<AsyncMutex<()>>>) -> Arc<AsyncMutex<()>> {
     slot.get_or_init(|| Arc::new(AsyncMutex::new(()))).clone()
@@ -428,9 +432,103 @@ impl App {
                 let run_id = self.script_run_seq;
                 let tx = self.ext_tx.clone();
                 tokio::spawn(async move {
-                    while let Some(ev) = stream.events.recv().await {
-                        if tx.send(ExternalEvent::Script(run_id, ev)).is_err() {
-                            break;
+                    let mut pending = String::new();
+                    let mut last_flush: Option<Instant> = None;
+                    let flush_sleep = tokio::time::sleep(SCRIPT_OUTPUT_COALESCE);
+                    tokio::pin!(flush_sleep);
+                    let mut timer_active = false;
+
+                    loop {
+                        tokio::select! {
+                            maybe_ev = stream.events.recv() => {
+                                match maybe_ev {
+                                    Some(ScriptEvent::Output(chunk)) => {
+                                        let ready_now = last_flush
+                                            .is_none_or(|t| t.elapsed() >= SCRIPT_OUTPUT_COALESCE);
+                                        if pending.is_empty() && ready_now {
+                                            last_flush = Some(Instant::now());
+                                            if tx
+                                                .send(ExternalEvent::Script(
+                                                    run_id,
+                                                    ScriptEvent::Output(chunk),
+                                                ))
+                                                .is_err()
+                                            {
+                                                break;
+                                            }
+                                            continue;
+                                        }
+
+                                        pending.push_str(&chunk);
+                                        if pending.len() >= SCRIPT_OUTPUT_MAX_COALESCE_BYTES {
+                                            let batch = std::mem::take(&mut pending);
+                                            timer_active = false;
+                                            last_flush = Some(Instant::now());
+                                            if tx
+                                                .send(ExternalEvent::Script(
+                                                    run_id,
+                                                    ScriptEvent::Output(batch),
+                                                ))
+                                                .is_err()
+                                            {
+                                                break;
+                                            }
+                                        } else if !timer_active {
+                                            let wait = last_flush
+                                                .and_then(|t| {
+                                                    SCRIPT_OUTPUT_COALESCE.checked_sub(t.elapsed())
+                                                })
+                                                .unwrap_or(SCRIPT_OUTPUT_COALESCE);
+                                            flush_sleep
+                                                .as_mut()
+                                                .reset(tokio::time::Instant::now() + wait);
+                                            timer_active = true;
+                                        }
+                                    }
+                                    Some(other) => {
+                                        if !pending.is_empty() {
+                                            let batch = std::mem::take(&mut pending);
+                                            if tx
+                                                .send(ExternalEvent::Script(
+                                                    run_id,
+                                                    ScriptEvent::Output(batch),
+                                                ))
+                                                .is_err()
+                                            {
+                                                break;
+                                            }
+                                        }
+                                        let _ = tx.send(ExternalEvent::Script(run_id, other));
+                                        break;
+                                    }
+                                    None => {
+                                        if !pending.is_empty() {
+                                            let batch = std::mem::take(&mut pending);
+                                            let _ = tx.send(ExternalEvent::Script(
+                                                run_id,
+                                                ScriptEvent::Output(batch),
+                                            ));
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                            () = &mut flush_sleep, if timer_active => {
+                                timer_active = false;
+                                if !pending.is_empty() {
+                                    let batch = std::mem::take(&mut pending);
+                                    last_flush = Some(Instant::now());
+                                    if tx
+                                        .send(ExternalEvent::Script(
+                                            run_id,
+                                            ScriptEvent::Output(batch),
+                                        ))
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
                         }
                     }
                 });
@@ -438,7 +536,6 @@ impl App {
                     run_id,
                     title: script.title,
                     terminal: TerminalBuffer::new(MAX_SCRIPT_LOG_LINES),
-                    rendered_output: String::new(),
                     running: true,
                     interactive,
                     input: String::new(),
@@ -447,14 +544,25 @@ impl App {
                     success: None,
                     error: None,
                     cancel: Some(stream.cancel),
+                    follow_output: true,
+                    has_unseen_output: false,
+                    log_offset_y: 0.0,
+                    log_content_h: 0.0,
+                    log_snap_pending: true,
                 });
                 self.mode = PaletteMode::Search;
                 self.reset_scroll_state();
                 let snap = self.sync_selection_target(true);
+                let log_snap =
+                    operation::snap_to(self.script_log_scroll_id.clone(), RelativeOffset::END);
                 if interactive {
-                    Task::batch([snap, operation::focus(self.script_stdin_id.clone())])
+                    Task::batch([
+                        snap,
+                        log_snap,
+                        operation::focus(self.script_stdin_id.clone()),
+                    ])
                 } else {
-                    snap
+                    Task::batch([snap, log_snap])
                 }
             }
             Err(err) => {
