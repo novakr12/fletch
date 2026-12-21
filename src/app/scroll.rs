@@ -157,7 +157,7 @@ pub(super) fn reconcile_results_scrolled(
     false
 }
 
-pub(super) const LOG_UNFOLLOW_THRESHOLD: f32 = 6.0;
+pub(super) const LOG_UNFOLLOW_THRESHOLD: f32 = 2.0;
 pub(super) const LOG_REFOLLOW_THRESHOLD: f32 = 16.0;
 
 #[allow(clippy::too_many_arguments)]
@@ -165,7 +165,7 @@ pub(super) fn reconcile_script_log_scrolled(
     follow_output: &mut bool,
     has_unseen_output: &mut bool,
     last_offset_y: &mut f32,
-    last_content_h: &mut f32,
+    last_max_scroll: &mut f32,
     snap_pending: &mut bool,
     offset_y: f32,
     viewport_h: f32,
@@ -175,11 +175,17 @@ pub(super) fn reconcile_script_log_scrolled(
     let max_scroll = (content_h - viewport_h).max(0.0);
     let dist_from_bottom = (max_scroll - offset_y).max(0.0);
     let prev_offset = *last_offset_y;
-    let prev_content_h = *last_content_h;
+    let prev_max_scroll = *last_max_scroll;
+    let prev_dist = (prev_max_scroll - prev_offset).max(0.0);
     *last_offset_y = offset_y;
-    *last_content_h = content_h;
+    *last_max_scroll = max_scroll;
 
-    let content_grew_only = content_h > prev_content_h + 0.5 && offset_y >= prev_offset - 0.5;
+    if max_scroll <= 0.5 {
+        *follow_output = true;
+        *has_unseen_output = false;
+        *snap_pending = false;
+        return false;
+    }
 
     if *snap_pending {
         if dist_from_bottom <= LOG_UNFOLLOW_THRESHOLD {
@@ -187,7 +193,9 @@ pub(super) fn reconcile_script_log_scrolled(
             *has_unseen_output = false;
             return false;
         }
-        if content_grew_only {
+        let stayed_put =
+            (offset_y - prev_offset).abs() <= 0.5 && max_scroll >= prev_max_scroll - 0.5;
+        if stayed_put && prev_max_scroll > 0.0 {
             return false;
         }
         *snap_pending = false;
@@ -195,23 +203,23 @@ pub(super) fn reconcile_script_log_scrolled(
         return false;
     }
 
-    if max_scroll <= 0.5 {
-        *follow_output = true;
-        *has_unseen_output = false;
-        return false;
-    }
-
     if *follow_output {
-        if dist_from_bottom > LOG_UNFOLLOW_THRESHOLD && !content_grew_only {
+        if dist_from_bottom > LOG_UNFOLLOW_THRESHOLD {
+            let unsnapped_at_bottom = prev_dist <= LOG_UNFOLLOW_THRESHOLD
+                && max_scroll > prev_max_scroll + 0.5
+                && (offset_y - prev_offset).abs() <= 0.5;
+            if unsnapped_at_bottom {
+                *snap_pending = true;
+                return true;
+            }
             *follow_output = false;
         }
         return false;
     }
 
-    let scrolled_to_bottom = (dist_from_bottom <= LOG_REFOLLOW_THRESHOLD
-        && offset_y > prev_offset + 0.5)
-        || dist_from_bottom <= 2.0;
-    if scrolled_to_bottom {
+    let scrolled_down_to_bottom =
+        offset_y > prev_offset + 0.5 && dist_from_bottom <= LOG_REFOLLOW_THRESHOLD;
+    if scrolled_down_to_bottom {
         *follow_output = true;
         *has_unseen_output = false;
         *snap_pending = true;
@@ -360,64 +368,168 @@ mod tests {
     }
 
     #[test]
-    fn script_log_sticky_follow_tracks_user_scroll_and_growth() {
+    fn script_log_pauses_on_upward_scroll_even_while_output_grows() {
         let mut follow = true;
         let mut unseen = false;
         let mut last_offset = 0.0_f32;
-        let mut last_content = 0.0_f32;
+        let mut last_max_scroll = 0.0_f32;
         let mut snap_pending = true;
 
-        // Initial snap settles at the bottom.
+        // Initial snap settles at the bottom (max_scroll = 260).
         assert!(!reconcile_script_log_scrolled(
             &mut follow,
             &mut unseen,
             &mut last_offset,
-            &mut last_content,
+            &mut last_max_scroll,
             &mut snap_pending,
             260.0,
             140.0,
             400.0,
         ));
         assert!(follow);
-        assert!(!unseen);
         assert!(!snap_pending);
 
-        // Content grows while following (offset hasn't caught up yet) — must stay following.
+        // User scrolls up in the same frame content grows: net offset rises from 260 -> 300,
+        // but max_scroll grew 260 -> 360 (dist = 60). Must immediately pause without snapping.
         assert!(!reconcile_script_log_scrolled(
             &mut follow,
             &mut unseen,
             &mut last_offset,
-            &mut last_content,
+            &mut last_max_scroll,
+            &mut snap_pending,
+            300.0,
+            140.0,
+            500.0,
+        ));
+        assert!(!follow);
+        assert!(!snap_pending);
+
+        // Further output growth while paused must never re-engage or snap.
+        unseen = true;
+        assert!(!reconcile_script_log_scrolled(
+            &mut follow,
+            &mut unseen,
+            &mut last_offset,
+            &mut last_max_scroll,
+            &mut snap_pending,
+            300.0,
+            140.0,
+            620.0,
+        ));
+        assert!(!follow);
+        assert!(unseen);
+        assert!(!snap_pending);
+    }
+
+    #[test]
+    fn script_log_pauses_on_tiny_upward_scroll_and_relocks_when_bumped_at_bottom() {
+        let mut follow = true;
+        let mut unseen = false;
+        let mut last_offset = 260.0_f32;
+        let mut last_max_scroll = 260.0_f32;
+        let mut snap_pending = false;
+
+        // Tiny 4px upward scroll immediately pauses follow.
+        assert!(!reconcile_script_log_scrolled(
+            &mut follow,
+            &mut unseen,
+            &mut last_offset,
+            &mut last_max_scroll,
+            &mut snap_pending,
+            256.0,
+            140.0,
+            400.0,
+        ));
+        assert!(!follow);
+
+        // Re-follow by actively scrolling down to bottom (offset 256 -> 260, dist 0).
+        assert!(reconcile_script_log_scrolled(
+            &mut follow,
+            &mut unseen,
+            &mut last_offset,
+            &mut last_max_scroll,
+            &mut snap_pending,
+            260.0,
+            140.0,
+            400.0,
+        ));
+        assert!(follow);
+        assert!(snap_pending);
+
+        // One-shot snap settles.
+        assert!(!reconcile_script_log_scrolled(
+            &mut follow,
+            &mut unseen,
+            &mut last_offset,
+            &mut last_max_scroll,
+            &mut snap_pending,
+            260.0,
+            140.0,
+            400.0,
+        ));
+        assert!(follow);
+        assert!(!snap_pending);
+
+        // User bumped bottom edge (offset stayed at 260) and content grew (max_scroll 260 -> 320):
+        // re-locks Relative(1.0) so following continues.
+        assert!(reconcile_script_log_scrolled(
+            &mut follow,
+            &mut unseen,
+            &mut last_offset,
+            &mut last_max_scroll,
             &mut snap_pending,
             260.0,
             140.0,
             460.0,
         ));
         assert!(follow);
-        assert!(!snap_pending);
+        assert!(snap_pending);
 
-        // User scrolls upward slightly (> 6px from bottom) — pauses follow.
+        // Pre-snap echo while stayed put waits for the snap.
         assert!(!reconcile_script_log_scrolled(
             &mut follow,
             &mut unseen,
             &mut last_offset,
-            &mut last_content,
+            &mut last_max_scroll,
             &mut snap_pending,
-            310.0,
+            260.0,
             140.0,
-            460.0,
+            480.0,
+        ));
+        assert!(follow);
+        assert!(snap_pending);
+
+        // User scrolls away before snap completes — cancels snap and pauses follow.
+        assert!(!reconcile_script_log_scrolled(
+            &mut follow,
+            &mut unseen,
+            &mut last_offset,
+            &mut last_max_scroll,
+            &mut snap_pending,
+            200.0,
+            140.0,
+            480.0,
         ));
         assert!(!follow);
+        assert!(!snap_pending);
+    }
 
-        // Further upward scroll and content growth while paused never re-engage or snap.
-        unseen = true;
+    #[test]
+    fn script_log_does_not_refollow_without_downward_scroll() {
+        let mut follow = false;
+        let mut unseen = true;
+        let mut last_offset = 380.0_f32;
+        let mut last_max_scroll = 380.0_f32;
+        let mut snap_pending = false;
+
+        // Stagnant echo at exact bottom without downward motion does NOT falsely re-engage.
         assert!(!reconcile_script_log_scrolled(
             &mut follow,
             &mut unseen,
             &mut last_offset,
-            &mut last_content,
+            &mut last_max_scroll,
             &mut snap_pending,
-            180.0,
+            380.0,
             140.0,
             520.0,
         ));
@@ -425,65 +537,15 @@ mod tests {
         assert!(unseen);
         assert!(!snap_pending);
 
-        // User scrolls back near bottom (<= 16px, moving downward) — re-engages and requests snap.
+        // Active downward scroll back within 16px of bottom re-engages and requests snap.
+        last_offset = 350.0;
         assert!(reconcile_script_log_scrolled(
             &mut follow,
             &mut unseen,
             &mut last_offset,
-            &mut last_content,
+            &mut last_max_scroll,
             &mut snap_pending,
-            368.0,
-            140.0,
-            520.0,
-        ));
-        assert!(follow);
-        assert!(!unseen);
-        assert!(snap_pending);
-
-        // Content growth right after re-follow before snap completes keeps waiting.
-        assert!(!reconcile_script_log_scrolled(
-            &mut follow,
-            &mut unseen,
-            &mut last_offset,
-            &mut last_content,
-            &mut snap_pending,
-            368.0,
-            140.0,
-            580.0,
-        ));
-        assert!(follow);
-        assert!(snap_pending);
-
-        // Active upward scroll while snap is pending cancels snap and pauses follow.
-        assert!(!reconcile_script_log_scrolled(
-            &mut follow,
-            &mut unseen,
-            &mut last_offset,
-            &mut last_content,
-            &mut snap_pending,
-            300.0,
-            140.0,
-            580.0,
-        ));
-        assert!(!follow);
-        assert!(!snap_pending);
-    }
-
-    #[test]
-    fn script_log_refollows_at_exact_bottom_even_without_delta() {
-        let mut follow = false;
-        let mut unseen = true;
-        let mut last_offset = 380.0_f32;
-        let mut last_content = 520.0_f32;
-        let mut snap_pending = false;
-
-        assert!(reconcile_script_log_scrolled(
-            &mut follow,
-            &mut unseen,
-            &mut last_offset,
-            &mut last_content,
-            &mut snap_pending,
-            380.0,
+            370.0,
             140.0,
             520.0,
         ));

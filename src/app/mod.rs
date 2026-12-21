@@ -65,7 +65,7 @@ pub struct ScriptRunState {
     pub follow_output: bool,
     pub has_unseen_output: bool,
     pub log_offset_y: f32,
-    pub log_content_h: f32,
+    pub log_max_scroll: f32,
     pub log_snap_pending: bool,
 }
 
@@ -964,7 +964,6 @@ impl App {
                 TrayEvent::Quit => self.quit_app(),
             },
             Message::External(ExternalEvent::Script(run_id, ev)) => {
-                let mut should_snap = false;
                 let mut was_interactive_finish = false;
                 {
                     let Some(run) = self.script_run.as_mut().filter(|r| r.run_id == run_id) else {
@@ -999,19 +998,11 @@ impl App {
                             }
                         }
                     }
-                    if run.follow_output {
-                        run.log_snap_pending = true;
-                        should_snap = true;
-                    }
                 }
                 if was_interactive_finish {
                     self.reset_scroll_state();
                 }
-                if should_snap {
-                    operation::snap_to(self.script_log_scroll_id.clone(), RelativeOffset::END)
-                } else {
-                    Task::none()
-                }
+                Task::none()
             }
             Message::WindowOpened(id) => {
                 if self.window_id != Some(id) {
@@ -1023,7 +1014,17 @@ impl App {
                     PaletteMode::AddScript { .. } => self.add_script_title_id.clone(),
                     _ => self.search_input_id.clone(),
                 };
-                Task::batch([window::gain_focus(id), operation::focus(focus_id)])
+                let mut tasks = vec![window::gain_focus(id), operation::focus(focus_id)];
+                if let Some(run) = self.script_run.as_mut()
+                    && run.follow_output
+                {
+                    run.log_snap_pending = true;
+                    tasks.push(operation::snap_to(
+                        self.script_log_scroll_id.clone(),
+                        RelativeOffset::END,
+                    ));
+                }
+                Task::batch(tasks)
             }
             Message::WindowClosed(id) => {
                 if self.window_id == Some(id) {
@@ -1151,7 +1152,7 @@ impl App {
                         &mut run.follow_output,
                         &mut run.has_unseen_output,
                         &mut run.log_offset_y,
-                        &mut run.log_content_h,
+                        &mut run.log_max_scroll,
                         &mut run.log_snap_pending,
                         offset_y,
                         viewport_h,

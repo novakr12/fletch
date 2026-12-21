@@ -547,7 +547,7 @@ impl App {
                     follow_output: true,
                     has_unseen_output: false,
                     log_offset_y: 0.0,
-                    log_content_h: 0.0,
+                    log_max_scroll: 0.0,
                     log_snap_pending: true,
                 });
                 self.mode = PaletteMode::Search;
