@@ -1,12 +1,12 @@
 #[cfg(target_os = "linux")]
 use std::collections::HashMap;
 use std::collections::HashSet;
-#[cfg(target_os = "linux")]
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "windows"))]
 use std::process::Command;
+use std::time::SystemTime;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppEntry {
@@ -403,6 +403,103 @@ pub fn resolve_icon_path(icon: &str) -> Option<PathBuf> {
     }
 }
 
+/// Lightweight snapshot of application directories (mtime + entry counts) used to
+/// detect installs/removals without re-reading every `.desktop` or `.lnk` file.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AppsFingerprint(Vec<(PathBuf, Option<SystemTime>, usize)>);
+
+/// Compute a deterministic fingerprint across `roots` and their immediate subdirectories.
+pub fn apps_fingerprint_for(roots: &[PathBuf]) -> AppsFingerprint {
+    let mut entries = Vec::new();
+    for root in roots {
+        let Ok(meta) = fs::metadata(root) else {
+            entries.push((root.clone(), None, 0));
+            continue;
+        };
+        if !meta.is_dir() {
+            entries.push((root.clone(), None, 0));
+            continue;
+        }
+        let mut count = 0usize;
+        if let Ok(rd) = fs::read_dir(root) {
+            for entry in rd.filter_map(Result::ok) {
+                count += 1;
+                let path = entry.path();
+                let is_dir = entry
+                    .file_type()
+                    .map(|ft| {
+                        if ft.is_symlink() {
+                            path.is_dir()
+                        } else {
+                            ft.is_dir()
+                        }
+                    })
+                    .unwrap_or(false);
+                if is_dir {
+                    let sub_mtime = fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+                    let sub_count = fs::read_dir(&path)
+                        .map(|it| it.filter_map(Result::ok).count())
+                        .unwrap_or(0);
+                    entries.push((path, sub_mtime, sub_count));
+                }
+            }
+        }
+        entries.push((root.clone(), meta.modified().ok(), count));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    AppsFingerprint(entries)
+}
+
+/// Compute a fingerprint of the platform's application directories.
+pub fn apps_fingerprint() -> AppsFingerprint {
+    apps_fingerprint_for(&application_dirs())
+}
+
+/// Discover installed applications and capture the pre-scan directory fingerprint.
+pub fn discover_apps_with_fingerprint() -> (AppsFingerprint, Vec<AppEntry>) {
+    let fp = apps_fingerprint();
+    (fp, discover_apps())
+}
+
+/// Re-scan installed applications only when application directories changed since `last`.
+pub fn discover_apps_if_changed(
+    last: &AppsFingerprint,
+) -> Option<(AppsFingerprint, Vec<AppEntry>)> {
+    let current = apps_fingerprint();
+    if current == *last {
+        return None;
+    }
+    Some((current, discover_apps()))
+}
+
+fn application_dirs() -> Vec<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        linux_application_dirs()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows_application_dirs()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        Vec::new()
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_application_dirs() -> Vec<PathBuf> {
+    let mut dirs_to_scan = Vec::new();
+    if let Ok(program_data) = std::env::var("PROGRAMDATA") {
+        dirs_to_scan
+            .push(PathBuf::from(program_data).join("Microsoft/Windows/Start Menu/Programs"));
+    }
+    if let Ok(app_data) = std::env::var("APPDATA") {
+        dirs_to_scan.push(PathBuf::from(app_data).join("Microsoft/Windows/Start Menu/Programs"));
+    }
+    dirs_to_scan
+}
+
 /// Discover installed applications on Linux (XDG `.desktop`) and Windows (Start Menu `.lnk`).
 pub fn discover_apps() -> Vec<AppEntry> {
     let mut apps = Vec::new();
@@ -440,16 +537,7 @@ pub fn discover_apps() -> Vec<AppEntry> {
 
     #[cfg(target_os = "windows")]
     {
-        let mut dirs_to_scan = Vec::new();
-        if let Ok(program_data) = std::env::var("PROGRAMDATA") {
-            dirs_to_scan
-                .push(PathBuf::from(program_data).join("Microsoft/Windows/Start Menu/Programs"));
-        }
-        if let Ok(app_data) = std::env::var("APPDATA") {
-            dirs_to_scan
-                .push(PathBuf::from(app_data).join("Microsoft/Windows/Start Menu/Programs"));
-        }
-        for dir in dirs_to_scan {
+        for dir in windows_application_dirs() {
             if !dir.is_dir() {
                 continue;
             }
@@ -654,5 +742,49 @@ Exec=/usr/bin/code --new-window %F
             split_exec_args(r#"/usr/bin/app "%U""#),
             vec!["/usr/bin/app"]
         );
+    }
+
+    #[test]
+    fn apps_fingerprint_detects_new_removed_and_created_dirs() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("fletch-apps-fp-{}-{}", std::process::id(), nanos));
+        let _ = fs::remove_dir_all(&base);
+
+        let roots = vec![base.clone()];
+        let missing = apps_fingerprint_for(&roots);
+
+        fs::create_dir_all(&base).expect("create temp root");
+        let empty = apps_fingerprint_for(&roots);
+        assert_ne!(missing, empty);
+        assert_eq!(empty, apps_fingerprint_for(&roots));
+
+        let desktop = base.join("dropline.desktop");
+        fs::write(
+            &desktop,
+            "[Desktop Entry]\nType=Application\nName=Dropline\nExec=dropline\n",
+        )
+        .expect("write desktop file");
+        let with_file = apps_fingerprint_for(&roots);
+        assert_ne!(empty, with_file);
+        assert_eq!(with_file, apps_fingerprint_for(&roots));
+
+        let sub = base.join("sub");
+        fs::create_dir_all(&sub).expect("create subdir");
+        let with_sub = apps_fingerprint_for(&roots);
+        assert_ne!(with_file, with_sub);
+
+        fs::write(sub.join("nested.desktop"), "").expect("write nested file");
+        let with_nested = apps_fingerprint_for(&roots);
+        assert_ne!(with_sub, with_nested);
+
+        fs::remove_file(&desktop).expect("remove desktop file");
+        let after_remove = apps_fingerprint_for(&roots);
+        assert_ne!(with_nested, after_remove);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -59,14 +59,15 @@ where
 
 impl App {
     pub(super) fn reload_all_tasks(&mut self) -> Vec<Task<Message>> {
+        self.apps_refresh_busy = true;
         vec![
             Task::perform(
                 async {
-                    tokio::task::spawn_blocking(apps::discover_apps)
+                    tokio::task::spawn_blocking(apps::discover_apps_with_fingerprint)
                         .await
                         .unwrap_or_default()
                 },
-                Message::AppsLoaded,
+                |(fp, apps)| Message::AppsLoaded(fp, apps),
             ),
             Task::perform(
                 async {

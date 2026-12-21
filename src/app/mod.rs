@@ -8,7 +8,7 @@ use crate::keybinds::{self, KeyChord, KeybindTarget, ParsedKeybinds, RecordOutco
 use crate::theme::{self, Palette};
 use crate::tray::TrayEvent;
 use actions::blocking_action;
-use fletch_core::apps::AppEntry;
+use fletch_core::apps::{self, AppEntry, AppsFingerprint};
 use fletch_core::bangs::{self, BangMatch};
 use fletch_core::calc::{self, InstantResult};
 use fletch_core::clipboard::{self, ClipboardHistory, ClipboardKind, PolledClipboard};
@@ -191,7 +191,8 @@ pub enum Message {
     ToggleCloseOnBlur,
     ToggleStartInTray,
     ReloadIndex,
-    AppsLoaded(Vec<AppEntry>),
+    AppsLoaded(AppsFingerprint, Vec<AppEntry>),
+    AppsRefreshed(Option<(AppsFingerprint, Vec<AppEntry>)>),
     WindowsLoaded(Vec<WindowEntry>),
     FilesLoaded(Vec<FileEntry>),
     ScriptsLoaded(Vec<ScriptCommand>),
@@ -234,6 +235,8 @@ pub struct App {
     pub(super) frecency: FrecencyStore,
     pub(super) clipboard: ClipboardHistory,
     pub(super) apps: Vec<AppEntry>,
+    pub(super) apps_fingerprint: AppsFingerprint,
+    pub(super) apps_refresh_busy: bool,
     pub(super) windows: Vec<WindowEntry>,
     pub(super) files: Vec<FileEntry>,
     pub(super) scripts: Vec<ScriptCommand>,
@@ -345,6 +348,8 @@ impl App {
             frecency,
             clipboard,
             apps: Vec::new(),
+            apps_fingerprint: AppsFingerprint::default(),
+            apps_refresh_busy: false,
             windows: Vec::new(),
             files: Vec::new(),
             scripts: Vec::new(),
@@ -574,7 +579,24 @@ impl App {
         self.recompute_search();
         self.recompute_clipboard_filter();
 
+        let apps_task = if !self.apps_refresh_busy {
+            self.apps_refresh_busy = true;
+            let last_fp = self.apps_fingerprint.clone();
+            Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || apps::discover_apps_if_changed(&last_fp))
+                        .await
+                        .ok()
+                        .flatten()
+                },
+                Message::AppsRefreshed,
+            )
+        } else {
+            Task::none()
+        };
+
         let refresh_tasks = Task::batch([
+            apps_task,
             Task::perform(
                 async {
                     tokio::task::spawn_blocking(windows::list_windows)
@@ -1437,13 +1459,31 @@ impl App {
                 self.set_toast("Reloading apps, files & scripts…", false);
                 Task::batch(self.reload_all_tasks())
             }
-            Message::AppsLoaded(apps) => {
+            Message::AppsLoaded(fp, apps) => {
+                self.apps_refresh_busy = false;
+                self.apps_fingerprint = fp;
                 self.apps = apps;
+                self.icon_cache.clear_failed();
                 self.recompute_search();
                 Task::batch([
                     self.ensure_visible_icons(),
                     self.sync_selection_target(true),
                 ])
+            }
+            Message::AppsRefreshed(Some((fp, apps))) => {
+                self.apps_refresh_busy = false;
+                self.apps_fingerprint = fp;
+                self.apps = apps;
+                self.icon_cache.clear_failed();
+                self.recompute_search();
+                Task::batch([
+                    self.ensure_visible_icons(),
+                    self.sync_selection_target(true),
+                ])
+            }
+            Message::AppsRefreshed(None) => {
+                self.apps_refresh_busy = false;
+                Task::none()
             }
             Message::WindowsLoaded(windows) => {
                 self.windows = windows;
