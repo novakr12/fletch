@@ -122,6 +122,31 @@ fn build_external_stream() -> impl Stream<Item = Message> + use<> {
     )
 }
 
+fn build_clipboard_stream() -> impl Stream<Item = Message> + use<> {
+    stream::channel(4, move |mut tx: futures_mpsc::Sender<Message>| async move {
+        #[cfg(target_os = "linux")]
+        if let Some(mut child) = clipboard::spawn_wayland_watcher()
+            && let Some(stdout) = child.stdout.take()
+        {
+            use tokio::io::{AsyncBufReadExt, BufReader};
+            let mut changes = BufReader::new(stdout).lines();
+            while let Ok(Some(_)) = changes.next_line().await {
+                if tx.send(Message::ClipboardPollTick).await.is_err() {
+                    return;
+                }
+            }
+        }
+        let mut interval = tokio::time::interval(Duration::from_millis(1_200));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            if tx.send(Message::ClipboardPollTick).await.is_err() {
+                return;
+            }
+        }
+    })
+}
+
 fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
     if needle_lower.is_empty() {
         return true;
@@ -273,6 +298,7 @@ pub struct App {
     pub(super) toast: Option<Toast>,
     pub(super) loading_files: bool,
     pub(super) clipboard_poll_busy: bool,
+    clipboard_poll_again: bool,
     pub(super) system_dark: bool,
     pub(super) search_input_id: Id,
     pub(super) script_arg_input_id: Id,
@@ -386,6 +412,7 @@ impl App {
             toast: None,
             loading_files: true,
             clipboard_poll_busy: false,
+            clipboard_poll_again: false,
             system_dark,
             search_input_id: Id::new("fletch-search-input"),
             script_arg_input_id: Id::new("fletch-script-arg-input"),
@@ -438,7 +465,7 @@ impl App {
     pub fn subscription(&self) -> Subscription<Message> {
         let mut subs = vec![
             external_subscription(),
-            time::every(Duration::from_millis(1_200)).map(|_| Message::ClipboardPollTick),
+            Subscription::run(build_clipboard_stream),
             window::close_requests().map(Message::CloseRequested),
             window::close_events().map(Message::WindowClosed),
             iced::system::theme_changes().map(Message::SystemThemeChanged),
@@ -1587,6 +1614,7 @@ impl App {
             }
             Message::ClipboardPollTick => {
                 if self.clipboard_poll_busy {
+                    self.clipboard_poll_again = true;
                     return Task::none();
                 }
                 self.clipboard_poll_busy = true;
@@ -1630,18 +1658,22 @@ impl App {
                         self.clipboard.push_prepared_item(item, max_items)
                     }
                 };
+                let mut tasks = Vec::new();
                 if changed {
                     self.save_clipboard();
                     self.recompute_clipboard_filter();
                     if self.mode == PaletteMode::Clipboard {
-                        return Task::batch([
+                        tasks.extend([
                             self.sync_selection_target(false),
                             self.ensure_clipboard_thumbnails(),
                             self.ensure_clipboard_preview(),
                         ]);
                     }
                 }
-                Task::none()
+                if std::mem::take(&mut self.clipboard_poll_again) {
+                    tasks.push(self.update(Message::ClipboardPollTick));
+                }
+                Task::batch(tasks)
             }
             Message::StopRunningScript => {
                 if let Some(run) = self.script_run.as_mut()

@@ -451,6 +451,21 @@ fn is_wayland() -> bool {
 }
 
 #[cfg(target_os = "linux")]
+pub fn spawn_wayland_watcher() -> Option<tokio::process::Child> {
+    if !is_wayland() {
+        return None;
+    }
+    tokio::process::Command::new("wl-paste")
+        .args(["--watch", "printf", "1\n"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()
+}
+
+#[cfg(target_os = "linux")]
 fn run_wl_paste_capped(args: &[&str], limit: usize) -> Option<Vec<u8>> {
     let mut child = Command::new("wl-paste")
         .args(args)
