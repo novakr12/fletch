@@ -89,7 +89,7 @@ pub fn start(tx: UnboundedSender<TrayEvent>) {
 
     let mut icons = Vec::new();
     for px in [24u32, 48u32] {
-        if let Some(rgba) = crate::icons::app_logo_rgba(px) {
+        if let Some(rgba) = crate::icons::tray_rgba(px) {
             let argb: Vec<u8> = rgba
                 .as_chunks::<4>()
                 .0
@@ -139,8 +139,7 @@ pub fn start(tx: UnboundedSender<TrayEvent>) {
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&quit);
 
-        let icon =
-            crate::icons::app_logo_rgba(32).and_then(|rgba| Icon::from_rgba(rgba, 32, 32).ok());
+        let icon = crate::icons::tray_rgba(32).and_then(|rgba| Icon::from_rgba(rgba, 32, 32).ok());
 
         let mut builder = TrayIconBuilder::new()
             .with_tooltip("Fletch")
