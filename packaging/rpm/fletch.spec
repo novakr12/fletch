@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           fletch
-Version:        0.1.3
+Version:        0.1.4
 Release:        1%{?dist}
 Summary:        Fast command palette, app launcher, clipboard hub, and script runner
 
@@ -75,6 +75,9 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Fletch.svg
 
 %changelog
+* Tue Dec 22 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.4-1
+- Keep password-manager entries out of clipboard history, restrict the data folder to the user, and stop script child processes on stop or timeout
+
 * Mon Dec 21 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.3-1
 - Smoother per-line script log scrolling, output coalescing, and sticky tail-following with a jump-to-latest button
 

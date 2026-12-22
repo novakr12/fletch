@@ -72,6 +72,8 @@ pub async fn run_script(script: &ScriptCommand, arg: Option<&str>) -> io::Result
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
 
     let mut child = cmd.spawn()?;
     let stdout_pipe = child.stdout.take();
@@ -108,8 +110,7 @@ pub async fn run_script(script: &ScriptCommand, arg: Option<&str>) -> io::Result
         Err(_) => {
             out_abort.abort();
             err_abort.abort();
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            kill_tree(&mut child).await;
             Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "script execution timed out",
@@ -379,6 +380,8 @@ fn spawn_pipe_stream(script: &ScriptCommand, arg: Option<&str>) -> io::Result<St
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
     .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
 
     let mut child = cmd.spawn()?;
     let stdout_pipe = child.stdout.take();
@@ -429,13 +432,11 @@ fn spawn_pipe_stream(script: &ScriptCommand, arg: Option<&str>) -> io::Result<St
                         cancel_dropped = true;
                         continue;
                     }
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
+                    kill_tree(&mut child).await;
                     break (false, Some("Stopped".to_string()));
                 }
                 _ = &mut sleep => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
+                    kill_tree(&mut child).await;
                     break (false, Some(format!("Timed out after {timeout_secs}s")));
                 }
             }
@@ -458,6 +459,25 @@ fn spawn_pipe_stream(script: &ScriptCommand, arg: Option<&str>) -> io::Result<St
         stdin: stdin_tx,
         cancel: cancel_tx,
     })
+}
+
+async fn kill_tree(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        let _ = unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let _ = unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(pid) = child.id() {
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
+    let _ = child.kill().await;
 }
 
 async fn stream_reader_chunks<R: tokio::io::AsyncRead + Unpin>(
@@ -708,5 +728,43 @@ mod tests {
         assert!(sent, "prompt was never seen: {lines:?}");
         assert!(lines.join("\n").contains("Hello world"), "got: {lines:?}");
         assert_eq!(finished, Some((true, None)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_and_timeout_kill_child_processes() {
+        let dir = std::env::temp_dir().join(format!("fletch-scripts-tree-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create dir");
+        fs::write(
+            dir.join("slow.sh"),
+            "#!/bin/sh\n# @fletch.mode full\n# @fletch.timeout 1\nsleep 30 &\necho $!\nwait\n",
+        )
+        .expect("write script");
+        let mut script = discover_scripts_in(&dir).remove(0);
+
+        let started = std::time::Instant::now();
+        assert!(run_script(&script, None).await.is_err(), "must time out");
+
+        script.timeout_secs = 60;
+        let mut stream = spawn_script_stream(&script, None).expect("spawn stream");
+        let Some(ScriptEvent::Output(pid)) = stream.events.recv().await else {
+            panic!("no output");
+        };
+        stream.cancel.send(()).expect("cancel");
+        while !matches!(
+            stream.events.recv().await,
+            Some(ScriptEvent::Finished { .. }) | None
+        ) {}
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let _ = fs::remove_dir_all(&dir);
+
+        let pid: i32 = pid.trim().parse().expect("pid");
+        for _ in 0..100 {
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("child {pid} survived Stop");
     }
 }

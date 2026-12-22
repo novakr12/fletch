@@ -142,6 +142,13 @@ pub fn decode_png_limited(bytes: &[u8]) -> Option<image::DynamicImage> {
 
 impl ClipboardHistory {
     pub fn load() -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = data_dir();
+            let _ = fs::create_dir_all(&dir);
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
         Self::load_from(&clipboard_history_path())
     }
 
@@ -465,6 +472,107 @@ fn run_wl_paste_capped(args: &[&str], limit: usize) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+#[cfg(target_os = "linux")]
+fn has_concealed_type(types: &str) -> bool {
+    types.lines().any(|t| {
+        let t = t.trim().to_ascii_lowercase();
+        t.contains("passwordmanager") || t == "application/x-password"
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn x11_clipboard_types() -> Option<String> {
+    use std::time::{Duration, Instant};
+    use x11rb::connection::Connection;
+    use x11rb::protocol::Event;
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, CreateWindowAux, WindowClass};
+
+    let (conn, screen) = x11rb::connect(None).ok()?;
+    let window = conn.generate_id().ok()?;
+    let root = conn.setup().roots.get(screen)?.root;
+    conn.create_window(
+        0,
+        window,
+        root,
+        0,
+        0,
+        1,
+        1,
+        0,
+        WindowClass::INPUT_ONLY,
+        0,
+        &CreateWindowAux::new(),
+    )
+    .ok()?;
+    let atom = |name: &[u8]| Some(conn.intern_atom(false, name).ok()?.reply().ok()?.atom);
+    let targets = atom(b"TARGETS")?;
+    conn.convert_selection(
+        window,
+        atom(b"CLIPBOARD")?,
+        targets,
+        targets,
+        x11rb::CURRENT_TIME,
+    )
+    .ok()?;
+    conn.flush().ok()?;
+
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let property = loop {
+        match conn.poll_for_event().ok()? {
+            Some(Event::SelectionNotify(e)) => break e.property,
+            Some(_) => {}
+            None if Instant::now() >= deadline => return None,
+            None => std::thread::sleep(Duration::from_millis(2)),
+        }
+    };
+    if property == x11rb::NONE {
+        return Some(String::new());
+    }
+    let reply = conn
+        .get_property(true, window, property, AtomEnum::ANY, 0, 1024)
+        .ok()?
+        .reply()
+        .ok()?;
+    let mut types = String::new();
+    for atom in reply.value32()? {
+        let name = conn.get_atom_name(atom).ok()?.reply().ok()?.name;
+        types.push_str(&String::from_utf8_lossy(&name));
+        types.push('\n');
+    }
+    Some(types)
+}
+
+fn is_clipboard_concealed() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if is_wayland() {
+            run_wl_paste_capped(&["--list-types"], 64 * 1024)
+                .is_some_and(|out| has_concealed_type(&String::from_utf8_lossy(&out)))
+        } else {
+            x11_clipboard_types().is_none_or(|types| has_concealed_type(&types))
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn RegisterClipboardFormatW(name: *const u16) -> u32;
+            fn IsClipboardFormatAvailable(format: u32) -> i32;
+        }
+        let name: Vec<u16> = "ExcludeClipboardContentFromMonitorProcessing\0"
+            .encode_utf16()
+            .collect();
+        unsafe {
+            let format = RegisterClipboardFormatW(name.as_ptr());
+            format != 0 && IsClipboardFormatAvailable(format) != 0
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        false
+    }
+}
+
 fn with_persistent_arboard<R>(f: impl FnOnce(&mut arboard::Clipboard) -> Option<R>) -> Option<R> {
     static CB: OnceLock<Mutex<Option<arboard::Clipboard>>> = OnceLock::new();
     let mutex = CB.get_or_init(|| Mutex::new(None));
@@ -489,6 +597,9 @@ pub fn poll_os_clipboard(
         }
         let id = text_id(&text);
         if last_id == Some(id.as_str()) {
+            return PolledClipboard::Unchanged;
+        }
+        if is_clipboard_concealed() {
             return PolledClipboard::Unchanged;
         }
         return PolledClipboard::Text(text);
@@ -778,5 +889,14 @@ mod tests {
         let preview = make_preview(&long_ws);
         assert!(preview.ends_with('…'));
         assert!(preview.chars().count() <= MAX_PREVIEW_CHARS);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn detects_password_manager_types() {
+        assert!(has_concealed_type(
+            "text/plain\nx-kde-passwordManagerHint\n"
+        ));
+        assert!(!has_concealed_type("text/plain;charset=utf-8\nimage/png\n"));
     }
 }

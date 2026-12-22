@@ -227,7 +227,6 @@ fn slugify(title: &str) -> String {
 }
 
 #[cfg(not(target_os = "windows"))]
-#[cfg(not(target_os = "windows"))]
 fn shell_single_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
 }

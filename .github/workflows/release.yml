@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Fletch release version (e.g. 0.1.2)"
+        description: "Fletch release version (e.g. 0.1.4)"
         type: string
-        default: "0.1.2"
+        default: "0.1.4"
         required: true
       publish:
         description: "Create GitHub release"
