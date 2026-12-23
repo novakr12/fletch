@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           fletch
-Version:        0.1.6
+Version:        0.1.7
 Release:        1%{?dist}
 Summary:        Fast command palette, app launcher, clipboard hub, and script runner
 
@@ -75,6 +75,10 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Fletch.svg
 
 %changelog
+* Wed Dec 23 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.7-1
+- Show script output across the whole window, with Expand and Shrink buttons
+- Scroll script output with the arrow and Page keys
+
 * Tue Dec 22 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.6-1
 - Make the tray icon brighter and easier to see on dark and light bars
 

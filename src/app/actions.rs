@@ -549,6 +549,7 @@ impl App {
                     log_offset_y: 0.0,
                     log_max_scroll: 0.0,
                     log_snap_pending: true,
+                    expanded: true,
                 });
                 self.mode = PaletteMode::Search;
                 self.reset_scroll_state();

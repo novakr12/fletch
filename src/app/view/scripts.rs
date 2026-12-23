@@ -5,7 +5,7 @@ use fletch_core::scripts::ScriptMode;
 use iced::font::{self, Font};
 use iced::widget::text::Wrapping;
 use iced::widget::{Column, button, column, container, row, scrollable, space, text, text_input};
-use iced::{Alignment, Element, Fill, Padding};
+use iced::{Alignment, Element, Fill, Length, Padding};
 use std::path::Path;
 
 #[allow(clippy::too_many_arguments)]
@@ -292,6 +292,12 @@ pub(super) fn view_script_run_drawer<'a>(
     }
 
     header = header.push(
+        button(text(if run.expanded { "Shrink" } else { "Expand" }).size(11))
+            .padding([3, 9])
+            .style(theme::subtle_button(palette))
+            .on_press(Message::ToggleScriptLogSize),
+    );
+    header = header.push(
         button(text("Copy").size(11))
             .padding([3, 9])
             .style(theme::subtle_button(palette))
@@ -410,8 +416,16 @@ pub(super) fn view_script_run_drawer<'a>(
             .push(container(input_row).padding(Padding::from([6, 8])));
     }
 
+    let height: Length = if run.expanded {
+        Fill
+    } else if show_input {
+        220.into()
+    } else {
+        176.into()
+    };
+
     container(drawer_col)
-        .height(if show_input { 220 } else { 176 })
+        .height(height)
         .width(Fill)
         .style(theme::preview_panel(palette))
         .into()

@@ -284,6 +284,18 @@ fn view_footer(app: &App, palette: Palette) -> Element<'_, Message> {
         text(&toast.text).size(12).color(color).into()
     } else {
         match app.mode {
+            PaletteMode::Search
+                if app.script_log_expanded() && app.interactive_script_running() =>
+            {
+                key_hint(palette, "↵", "Send")
+            }
+            PaletteMode::Search if app.script_log_expanded() => row![
+                key_hint(palette, "↑↓", "Scroll"),
+                key_hint(palette, &app.parsed_keybinds.next_filter_label, "Results"),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .into(),
             PaletteMode::Search if app.filter == SearchFilter::Scripts => row![
                 key_hint(palette, "↑↓", "Move"),
                 key_hint(palette, "↵", "Run"),

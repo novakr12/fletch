@@ -46,6 +46,8 @@ pub(super) const SEARCH_LIST_PAD_Y: f32 = 4.0;
 pub(super) const CLIP_LIST_PAD_Y: f32 = 2.0;
 const BLUR_GRACE_MS: u128 = 350;
 const TOAST_TTL_SECS: u64 = 3;
+const LOG_LINE_SCROLL: f32 = 45.0;
+const LOG_PAGE_SCROLL: f32 = 300.0;
 pub(super) const MAX_CACHED_ICONS: usize = 128;
 pub(super) const MAX_CACHED_CLIP_THUMBS: usize = 48;
 pub(super) const MAX_SCRIPT_LOG_LINES: usize = 500;
@@ -67,6 +69,7 @@ pub struct ScriptRunState {
     pub log_offset_y: f32,
     pub log_max_scroll: f32,
     pub log_snap_pending: bool,
+    pub expanded: bool,
 }
 
 impl ScriptRunState {
@@ -194,6 +197,7 @@ pub enum Message {
         content_h: f32,
     },
     FollowScriptOutput,
+    ToggleScriptLogSize,
     ScriptArgChanged(String),
     ScriptArgSubmit,
     OpenAddScript,
@@ -694,12 +698,38 @@ impl App {
         });
     }
 
-    fn interactive_script_running(&self) -> bool {
+    pub(super) fn interactive_script_running(&self) -> bool {
         self.mode == PaletteMode::Search
             && self
                 .script_run
                 .as_ref()
                 .is_some_and(|r| r.running && r.interactive)
+    }
+
+    pub(super) fn script_log_expanded(&self) -> bool {
+        self.mode == PaletteMode::Search && self.script_run.as_ref().is_some_and(|r| r.expanded)
+    }
+
+    fn set_script_log_expanded(&mut self, expanded: bool) -> Task<Message> {
+        let Some(run) = self.script_run.as_mut().filter(|r| r.expanded != expanded) else {
+            return Task::none();
+        };
+        run.expanded = expanded;
+        let log_id = self.script_log_scroll_id.clone();
+        let restore_log = if run.follow_output {
+            run.log_snap_pending = true;
+            operation::snap_to(log_id, RelativeOffset::END)
+        } else {
+            operation::scroll_to(
+                log_id,
+                AbsoluteOffset {
+                    x: Some(0.0),
+                    y: Some(run.log_offset_y),
+                },
+            )
+        };
+        self.reset_scroll_state();
+        Task::batch([self.sync_selection_target(true), restore_log])
     }
 
     fn apply_recorded_keybind(&mut self, target: KeybindTarget, chord: KeyChord) {
@@ -799,13 +829,28 @@ impl App {
         if self.mode == PaletteMode::Search
             && self.parsed_keybinds.next_filter.matches(&key, modifiers)
         {
+            let shrink = self.set_script_log_expanded(false);
             self.filter = self.filter.next();
             self.selected_index = 0;
             self.hovered_script_row = None;
             self.reset_scroll_state();
             self.recompute_search();
             let snap = self.sync_selection_target(true);
-            return Task::batch([self.ensure_visible_icons(), snap]);
+            return Task::batch([shrink, self.ensure_visible_icons(), snap]);
+        }
+
+        if self.script_log_expanded() {
+            let delta = match key {
+                Key::Named(Named::ArrowUp) => -LOG_LINE_SCROLL,
+                Key::Named(Named::ArrowDown) => LOG_LINE_SCROLL,
+                Key::Named(Named::PageUp) => -LOG_PAGE_SCROLL,
+                Key::Named(Named::PageDown) => LOG_PAGE_SCROLL,
+                _ => return Task::none(),
+            };
+            return operation::scroll_by(
+                self.script_log_scroll_id.clone(),
+                AbsoluteOffset { x: 0.0, y: delta },
+            );
         }
 
         if self.mode == PaletteMode::Search
@@ -1103,10 +1148,11 @@ impl App {
                 self.query = new_query;
                 self.selected_index = 0;
                 if self.mode == PaletteMode::Search {
+                    let shrink = self.set_script_log_expanded(false);
                     self.reset_scroll_state();
                     self.recompute_search();
                     let snap = self.sync_selection_target(true);
-                    return Task::batch([self.ensure_visible_icons(), snap]);
+                    return Task::batch([shrink, self.ensure_visible_icons(), snap]);
                 }
                 self.recompute_clipboard_filter();
                 Task::batch([
@@ -1117,6 +1163,7 @@ impl App {
             }
             Message::FilterSelected(filter) => {
                 self.mode = PaletteMode::Search;
+                let shrink = self.set_script_log_expanded(false);
                 self.filter = filter;
                 self.selected_index = 0;
                 self.hovered_script_row = None;
@@ -1124,6 +1171,7 @@ impl App {
                 self.recompute_search();
                 let snap = self.sync_selection_target(true);
                 Task::batch([
+                    shrink,
                     self.ensure_visible_icons(),
                     snap,
                     operation::focus(self.search_input_id.clone()),
@@ -1203,6 +1251,15 @@ impl App {
                     );
                 }
                 Task::none()
+            }
+            Message::ToggleScriptLogSize => {
+                let expanded = self.script_log_expanded();
+                let resize = self.set_script_log_expanded(!expanded);
+                if self.interactive_script_running() {
+                    Task::batch([resize, operation::focus(self.script_stdin_id.clone())])
+                } else {
+                    resize
+                }
             }
             Message::ClipboardSelect(id) => {
                 let Some(item) = self.clipboard.items.iter().find(|i| i.id == id).cloned() else {

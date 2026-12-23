@@ -1,7 +1,7 @@
 use super::scripts::view_script_run_drawer;
 use super::{SlidingListLayout, monogram_icon, sliding_list};
 use crate::app::model::{PaletteMode, RankedItem, SearchFilter, SearchItem};
-use crate::app::{App, Message, ROW_GAP, ROW_HEIGHT};
+use crate::app::{App, Message, ROW_GAP, ROW_HEIGHT, ScriptRunState};
 use crate::theme::{self, Palette};
 use iced::font::{self, Font};
 use iced::widget::text::{Span, Wrapping};
@@ -46,7 +46,28 @@ fn view_filter_strip(app: &App, palette: Palette) -> Element<'_, Message> {
         .into()
 }
 
+fn view_script_log<'a>(
+    app: &'a App,
+    palette: Palette,
+    run: &'a ScriptRunState,
+) -> iced::widget::Container<'a, Message> {
+    container(view_script_run_drawer(app, palette, run))
+        .padding(Padding {
+            top: 6.0,
+            right: 12.0,
+            bottom: 8.0,
+            left: 12.0,
+        })
+        .width(Fill)
+}
+
 pub(super) fn view_search_body(app: &App, palette: Palette) -> Element<'_, Message> {
+    if app.script_log_expanded()
+        && let Some(run) = &app.script_run
+    {
+        return view_script_log(app, palette, run).height(Fill).into();
+    }
+
     let strip = view_filter_strip(app, palette);
     let has_instant = app.has_instant_card();
 
@@ -160,16 +181,7 @@ pub(super) fn view_search_body(app: &App, palette: Palette) -> Element<'_, Messa
     }
 
     if let Some(run) = &app.script_run {
-        body = body.push(
-            container(view_script_run_drawer(app, palette, run))
-                .padding(Padding {
-                    top: 6.0,
-                    right: 12.0,
-                    bottom: 8.0,
-                    left: 12.0,
-                })
-                .width(Fill),
-        );
+        body = body.push(view_script_log(app, palette, run));
     }
 
     body.into()

@@ -44,6 +44,8 @@ Run `fletch --help` for all CLI flags (`--toggle`, `--show`, `--clipboard`, `--a
 
 Add and edit scripts from the **Scripts** tab, via `fletch --add-script`, or by placing `.sh`, `.py`, `.js`, or `.ps1` files in `~/.config/fletch/scripts/` (`%APPDATA%\fletch\scripts\` on Windows). Optional `@fletch.*` header comments customize `title`, `description`, `mode` (`full`, `interactive`, `silent`), `arg`, and `timeout`.
 
+While a script runs, its output fills the window. Start typing or press `Tab` to get back to the results; the log then shrinks to a panel at the bottom. **Expand** and **Shrink** switch between the two sizes.
+
 ## Build from source
 
 Requires Rust (edition 2024):
