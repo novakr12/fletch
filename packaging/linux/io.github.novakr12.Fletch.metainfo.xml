@@ -24,6 +24,11 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.1.8" date="2026-12-23">
+      <description>
+        <p>New files show up in search the next time you open Fletch, and it tells you when the file limit is reached.</p>
+      </description>
+    </release>
     <release version="0.1.7" date="2026-12-23">
       <description>
         <p>Show script output across the whole window while a script runs, with a button to shrink it and keyboard scrolling.</p>

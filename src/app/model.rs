@@ -13,20 +13,61 @@ pub enum PaletteMode {
     Search,
     Clipboard,
     Settings,
-    AddScript {
-        editing_path: Option<PathBuf>,
-        title: String,
-        description: String,
-        command: String,
-        is_multiline: bool,
-        mode: ScriptMode,
-        timeout_secs: u64,
-        needs_arg: bool,
-    },
+    AddScript(ScriptDraft),
     ScriptArg {
         script: ScriptCommand,
         input: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptDraft {
+    pub editing_path: Option<PathBuf>,
+    pub title: String,
+    pub description: String,
+    pub command: String,
+    pub is_multiline: bool,
+    pub mode: ScriptMode,
+    pub timeout_secs: u64,
+    pub needs_arg: bool,
+}
+
+impl Default for ScriptDraft {
+    fn default() -> Self {
+        Self {
+            editing_path: None,
+            title: String::new(),
+            description: String::new(),
+            command: String::new(),
+            is_multiline: false,
+            mode: ScriptMode::Full,
+            timeout_secs: 30,
+            needs_arg: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum DraftEdit {
+    Title(String),
+    Description(String),
+    Command(String),
+    Mode(ScriptMode),
+    Timeout(u64),
+    ToggleArg,
+}
+
+impl ScriptDraft {
+    pub fn apply(&mut self, edit: DraftEdit) {
+        match edit {
+            DraftEdit::Title(value) => self.title = value,
+            DraftEdit::Description(value) => self.description = value,
+            DraftEdit::Command(value) => self.command = value,
+            DraftEdit::Mode(value) => self.mode = value,
+            DraftEdit::Timeout(value) => self.timeout_secs = value,
+            DraftEdit::ToggleArg => self.needs_arg = !self.needs_arg,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -593,5 +634,32 @@ mod tests {
             10,
         );
         assert_eq!(for_top[0].item.title(), "Topgrade");
+    }
+
+    #[test]
+    fn script_draft_edits_only_touch_their_field() {
+        let mut draft = ScriptDraft::default();
+        assert_eq!(draft.timeout_secs, 30);
+        assert_eq!(draft.mode, ScriptMode::Full);
+
+        draft.apply(DraftEdit::Title("Update".into()));
+        draft.apply(DraftEdit::Command("topgrade".into()));
+        draft.apply(DraftEdit::Mode(ScriptMode::Silent));
+        draft.apply(DraftEdit::Timeout(120));
+        draft.apply(DraftEdit::ToggleArg);
+        assert_eq!(
+            draft,
+            ScriptDraft {
+                title: "Update".into(),
+                command: "topgrade".into(),
+                mode: ScriptMode::Silent,
+                timeout_secs: 120,
+                needs_arg: true,
+                ..ScriptDraft::default()
+            }
+        );
+
+        draft.apply(DraftEdit::ToggleArg);
+        assert!(!draft.needs_arg);
     }
 }

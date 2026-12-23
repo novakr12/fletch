@@ -1,4 +1,5 @@
 mod actions;
+mod handlers;
 pub mod model;
 mod scroll;
 mod view;
@@ -11,12 +12,12 @@ use actions::blocking_action;
 use fletch_core::apps::{self, AppEntry, AppsFingerprint};
 use fletch_core::bangs::{self, BangMatch};
 use fletch_core::calc::{self, InstantResult};
-use fletch_core::clipboard::{self, ClipboardHistory, ClipboardKind, PolledClipboard};
-use fletch_core::config::{Config, Keybinds, ThemeMode};
+use fletch_core::clipboard::{self, ClipboardHistory, PolledClipboard};
+use fletch_core::config::{Config, ThemeMode};
 use fletch_core::files::{self, FileEntry};
 use fletch_core::frecency::FrecencyStore;
 use fletch_core::ipc::{self, IpcCommand};
-use fletch_core::scripts::{self, ScriptCommand, ScriptEvent, ScriptMode, TerminalBuffer};
+use fletch_core::scripts::{self, ScriptCommand, ScriptEvent, TerminalBuffer};
 use fletch_core::system::{self, MediaInfo, SystemCommand};
 use fletch_core::windows::{self, WindowEntry};
 use iced::futures::channel::mpsc as futures_mpsc;
@@ -28,7 +29,9 @@ use iced::widget::{
     scrollable::{AbsoluteOffset, RelativeOffset},
 };
 use iced::{Element, Subscription, Task, Theme, stream, window};
-use model::{PaletteMode, RankedItem, SearchFilter, SearchItem, rank_results};
+use model::{
+    DraftEdit, PaletteMode, RankedItem, ScriptDraft, SearchFilter, SearchItem, rank_results,
+};
 use scroll::{reconcile_results_scrolled, reconcile_script_log_scrolled};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
@@ -203,12 +206,7 @@ pub enum Message {
     OpenAddScript,
     OpenEditScript(ScriptCommand),
     OpenScriptFile(PathBuf),
-    AddScriptTitleChanged(String),
-    AddScriptDescChanged(String),
-    AddScriptCommandChanged(String),
-    AddScriptModeChanged(ScriptMode),
-    AddScriptTimeoutChanged(u64),
-    AddScriptToggleArg,
+    DraftEdited(DraftEdit),
     SaveNewScript,
     ScriptSaved {
         title: String,
@@ -301,6 +299,7 @@ pub struct App {
     pub(super) opened_at: Option<Instant>,
     pub(super) toast: Option<Toast>,
     pub(super) loading_files: bool,
+    files_refresh_busy: bool,
     pub(super) clipboard_poll_busy: bool,
     clipboard_poll_again: bool,
     pub(super) system_dark: bool,
@@ -415,6 +414,7 @@ impl App {
             opened_at: None,
             toast: None,
             loading_files: true,
+            files_refresh_busy: false,
             clipboard_poll_busy: false,
             clipboard_poll_again: false,
             system_dark,
@@ -578,7 +578,7 @@ impl App {
         let snap = self.sync_selection_target(true);
         let focus = match self.mode {
             PaletteMode::ScriptArg { .. } => operation::focus(self.script_arg_input_id.clone()),
-            PaletteMode::AddScript { .. } => operation::focus(self.add_script_title_id.clone()),
+            PaletteMode::AddScript(_) => operation::focus(self.add_script_title_id.clone()),
             PaletteMode::Search | PaletteMode::Clipboard => {
                 operation::focus(self.search_input_id.clone())
             }
@@ -637,8 +637,15 @@ impl App {
             Task::none()
         };
 
+        let files_task = if !self.files_refresh_busy {
+            self.spawn_file_index()
+        } else {
+            Task::none()
+        };
+
         let refresh_tasks = Task::batch([
             apps_task,
+            files_task,
             Task::perform(
                 async {
                     tokio::task::spawn_blocking(windows::list_windows)
@@ -655,7 +662,7 @@ impl App {
 
         let focus_id = match self.mode {
             PaletteMode::ScriptArg { .. } => self.script_arg_input_id.clone(),
-            PaletteMode::AddScript { .. } => self.add_script_title_id.clone(),
+            PaletteMode::AddScript(_) => self.add_script_title_id.clone(),
             _ => self.search_input_id.clone(),
         };
 
@@ -799,7 +806,7 @@ impl App {
         // Do not hijack typing/shortcuts inside AddScript or ScriptArg forms.
         if matches!(
             self.mode,
-            PaletteMode::AddScript { .. } | PaletteMode::ScriptArg { .. }
+            PaletteMode::AddScript(_) | PaletteMode::ScriptArg { .. }
         ) {
             return Task::none();
         }
@@ -1001,103 +1008,12 @@ impl App {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::External(ExternalEvent::Shutdown) => self.quit_app(),
-            Message::External(ExternalEvent::Ipc(cmd)) => match cmd {
-                IpcCommand::Toggle => {
-                    if self.window_id.is_some() {
-                        self.hide_window()
-                    } else {
-                        self.show_window(Some(PaletteMode::Search))
-                    }
-                }
-                IpcCommand::Show => self.show_window(Some(PaletteMode::Search)),
-                IpcCommand::Hide => self.hide_window(),
-                IpcCommand::Clipboard => {
-                    if self.window_id.is_some() && self.mode == PaletteMode::Clipboard {
-                        self.hide_window()
-                    } else {
-                        self.show_window(Some(PaletteMode::Clipboard))
-                    }
-                }
-                IpcCommand::Reload => self.update(Message::ReloadIndex),
-                IpcCommand::Quit => self.quit_app(),
-                IpcCommand::Ping => Task::none(),
-            },
-            Message::External(ExternalEvent::Tray(ev)) => match ev {
-                TrayEvent::Toggle => {
-                    if self.window_id.is_some() {
-                        self.hide_window()
-                    } else {
-                        self.show_window(Some(PaletteMode::Search))
-                    }
-                }
-                TrayEvent::OpenClipboard => self.show_window(Some(PaletteMode::Clipboard)),
-                TrayEvent::OpenSettings => self.show_window(Some(PaletteMode::Settings)),
-                TrayEvent::ReloadIndex => self.update(Message::ReloadIndex),
-                TrayEvent::Quit => self.quit_app(),
-            },
+            Message::External(ExternalEvent::Ipc(cmd)) => self.on_ipc(cmd),
+            Message::External(ExternalEvent::Tray(ev)) => self.on_tray(ev),
             Message::External(ExternalEvent::Script(run_id, ev)) => {
-                let mut was_interactive_finish = false;
-                {
-                    let Some(run) = self.script_run.as_mut().filter(|r| r.run_id == run_id) else {
-                        return Task::none();
-                    };
-                    match ev {
-                        ScriptEvent::Output(chunk) => {
-                            run.terminal.push_str(&chunk);
-                            if run.interactive
-                                && run
-                                    .terminal
-                                    .current_line()
-                                    .is_some_and(scripts::looks_like_password_prompt)
-                            {
-                                run.mask_input = true;
-                            }
-                            if !run.follow_output {
-                                run.has_unseen_output = true;
-                            }
-                        }
-                        ScriptEvent::Finished { success, error } => {
-                            was_interactive_finish = run.interactive;
-                            let had_error = error.is_some();
-                            run.running = false;
-                            run.stdin = None;
-                            run.mask_input = false;
-                            run.success = Some(success);
-                            run.error = error;
-                            run.cancel = None;
-                            if !run.follow_output && had_error {
-                                run.has_unseen_output = true;
-                            }
-                        }
-                    }
-                }
-                if was_interactive_finish {
-                    self.reset_scroll_state();
-                }
-                Task::none()
+                self.on_script_event(run_id, ev)
             }
-            Message::WindowOpened(id) => {
-                if self.window_id != Some(id) {
-                    return Task::none();
-                }
-                self.opened_at = Some(Instant::now());
-                let focus_id = match self.mode {
-                    PaletteMode::ScriptArg { .. } => self.script_arg_input_id.clone(),
-                    PaletteMode::AddScript { .. } => self.add_script_title_id.clone(),
-                    _ => self.search_input_id.clone(),
-                };
-                let mut tasks = vec![window::gain_focus(id), operation::focus(focus_id)];
-                if let Some(run) = self.script_run.as_mut()
-                    && run.follow_output
-                {
-                    run.log_snap_pending = true;
-                    tasks.push(operation::snap_to(
-                        self.script_log_scroll_id.clone(),
-                        RelativeOffset::END,
-                    ));
-                }
-                Task::batch(tasks)
-            }
+            Message::WindowOpened(id) => self.on_window_opened(id),
             Message::WindowClosed(id) => {
                 if self.window_id == Some(id) {
                     self.window_id = None;
@@ -1105,17 +1021,7 @@ impl App {
                 }
                 Task::none()
             }
-            Message::WindowUnfocused(id) => {
-                if self.config.close_on_blur
-                    && self.window_id == Some(id)
-                    && self
-                        .opened_at
-                        .is_some_and(|t| t.elapsed().as_millis() > BLUR_GRACE_MS)
-                {
-                    return self.hide_window();
-                }
-                Task::none()
-            }
+            Message::WindowUnfocused(id) => self.on_window_unfocused(id),
             Message::CloseRequested(id) => {
                 if self.window_id == Some(id) {
                     self.hide_window()
@@ -1129,54 +1035,8 @@ impl App {
                 Task::none()
             }
             Message::KeyPressed(ev) => self.handle_key(ev),
-            Message::QueryChanged(new_query) => {
-                self.hovered_script_row = None;
-                if self.mode == PaletteMode::Search
-                    && let Some(rest) = new_query.strip_prefix("cb ")
-                {
-                    self.mode = PaletteMode::Clipboard;
-                    self.query = rest.to_string();
-                    self.selected_index = 0;
-                    self.reset_scroll_state();
-                    self.recompute_clipboard_filter();
-                    return Task::batch([
-                        self.sync_selection_target(true),
-                        self.ensure_clipboard_thumbnails(),
-                        self.ensure_clipboard_preview(),
-                    ]);
-                }
-                self.query = new_query;
-                self.selected_index = 0;
-                if self.mode == PaletteMode::Search {
-                    let shrink = self.set_script_log_expanded(false);
-                    self.reset_scroll_state();
-                    self.recompute_search();
-                    let snap = self.sync_selection_target(true);
-                    return Task::batch([shrink, self.ensure_visible_icons(), snap]);
-                }
-                self.recompute_clipboard_filter();
-                Task::batch([
-                    self.sync_selection_target(true),
-                    self.ensure_clipboard_thumbnails(),
-                    self.ensure_clipboard_preview(),
-                ])
-            }
-            Message::FilterSelected(filter) => {
-                self.mode = PaletteMode::Search;
-                let shrink = self.set_script_log_expanded(false);
-                self.filter = filter;
-                self.selected_index = 0;
-                self.hovered_script_row = None;
-                self.reset_scroll_state();
-                self.recompute_search();
-                let snap = self.sync_selection_target(true);
-                Task::batch([
-                    shrink,
-                    self.ensure_visible_icons(),
-                    snap,
-                    operation::focus(self.search_input_id.clone()),
-                ])
-            }
+            Message::QueryChanged(new_query) => self.on_query_changed(new_query),
+            Message::FilterSelected(filter) => self.on_filter_selected(filter),
             Message::ModeSelected(mode) => self.switch_mode(mode),
             Message::ActivateInstant => self.activate_instant(),
             Message::ActivateResult(idx) => self.activate_result(idx),
@@ -1221,118 +1081,13 @@ impl App {
                 offset_y,
                 viewport_h,
                 content_h,
-            } => {
-                let should_snap = self.script_run.as_mut().is_some_and(|run| {
-                    reconcile_script_log_scrolled(
-                        &mut run.follow_output,
-                        &mut run.has_unseen_output,
-                        &mut run.log_offset_y,
-                        &mut run.log_max_scroll,
-                        &mut run.log_snap_pending,
-                        offset_y,
-                        viewport_h,
-                        content_h,
-                    )
-                });
-                if should_snap {
-                    operation::snap_to(self.script_log_scroll_id.clone(), RelativeOffset::END)
-                } else {
-                    Task::none()
-                }
-            }
-            Message::FollowScriptOutput => {
-                if let Some(run) = self.script_run.as_mut() {
-                    run.follow_output = true;
-                    run.has_unseen_output = false;
-                    run.log_snap_pending = true;
-                    return operation::snap_to(
-                        self.script_log_scroll_id.clone(),
-                        RelativeOffset::END,
-                    );
-                }
-                Task::none()
-            }
-            Message::ToggleScriptLogSize => {
-                let expanded = self.script_log_expanded();
-                let resize = self.set_script_log_expanded(!expanded);
-                if self.interactive_script_running() {
-                    Task::batch([resize, operation::focus(self.script_stdin_id.clone())])
-                } else {
-                    resize
-                }
-            }
-            Message::ClipboardSelect(id) => {
-                let Some(item) = self.clipboard.items.iter().find(|i| i.id == id).cloned() else {
-                    return Task::none();
-                };
-                self.last_polled_clip_id = Some(id);
-                let hide = self.hide_window();
-                let task = blocking_action(
-                    move || match item.kind {
-                        ClipboardKind::Text => clipboard::write_os_text(&item.content),
-                        ClipboardKind::Image => {
-                            if let Some(path) = item.image_path {
-                                clipboard::write_os_image_path(&path)
-                            } else {
-                                Ok(())
-                            }
-                        }
-                    },
-                    Some("Copied from history".to_string()),
-                );
-                Task::batch([task, hide])
-            }
-            Message::ClipboardTogglePin(id) => {
-                if self.clipboard.toggle_pin(&id) {
-                    self.save_clipboard();
-                    self.recompute_clipboard_filter();
-                    if let Some(new_idx) = self
-                        .cached_clipboard_indices
-                        .iter()
-                        .position(|&i| self.clipboard.items.get(i).is_some_and(|it| it.id == id))
-                    {
-                        self.selected_index = new_idx;
-                        return Task::batch([
-                            self.sync_selection_target(false),
-                            self.ensure_clipboard_preview(),
-                        ]);
-                    }
-                }
-                Task::none()
-            }
-            Message::ClipboardDelete(id) => {
-                if self.clipboard.remove(&id) {
-                    self.save_clipboard();
-                    if self
-                        .clip_preview
-                        .as_ref()
-                        .is_some_and(|(cached_id, _)| cached_id == &id)
-                    {
-                        self.clip_preview = None;
-                    }
-                    self.recompute_clipboard_filter();
-                    return Task::batch([
-                        self.sync_selection_target(true),
-                        self.ensure_clipboard_thumbnails(),
-                        self.ensure_clipboard_preview(),
-                    ]);
-                }
-                Task::none()
-            }
-            Message::ClipboardClearUnpinned => {
-                self.clipboard.clear_unpinned();
-                self.selected_index = 0;
-                self.clip_preview = None;
-                self.clip_preview_pending = None;
-                self.save_clipboard();
-                self.recompute_clipboard_filter();
-                self.set_toast("Cleared unpinned clipboard items", false);
-                Task::batch([
-                    self.sync_selection_target(true),
-                    self.ensure_clipboard_thumbnails(),
-                    self.ensure_clipboard_preview(),
-                ])
-            }
+            } => self.on_script_log_scrolled(offset_y, viewport_h, content_h),
+            Message::FollowScriptOutput => self.on_follow_script_output(),
+            Message::ToggleScriptLogSize => self.on_toggle_script_log_size(),
+            Message::ClipboardSelect(id) => self.on_clipboard_select(id),
+            Message::ClipboardTogglePin(id) => self.on_clipboard_toggle_pin(id),
+            Message::ClipboardDelete(id) => self.on_clipboard_delete(id),
+            Message::ClipboardClearUnpinned => self.on_clipboard_clear_unpinned(),
             Message::ScriptArgChanged(val) => {
                 if let PaletteMode::ScriptArg { input, .. } = &mut self.mode {
                     *input = val;
@@ -1346,161 +1101,23 @@ impl App {
                 Task::none()
             }
             Message::OpenAddScript => {
-                self.mode = PaletteMode::AddScript {
-                    editing_path: None,
-                    title: String::new(),
-                    description: String::new(),
-                    command: String::new(),
-                    is_multiline: false,
-                    mode: ScriptMode::Full,
-                    timeout_secs: 30,
-                    needs_arg: false,
-                };
+                self.mode = PaletteMode::AddScript(ScriptDraft::default());
                 operation::focus(self.add_script_title_id.clone())
             }
-            Message::OpenEditScript(script) => {
-                let body = match scripts::read_script_body(&script.path) {
-                    Ok(body) => body,
-                    Err(err) => {
-                        self.set_toast(format!("Cannot read script: {err}"), true);
-                        return Task::none();
-                    }
-                };
-                let is_multiline = body.contains('\n');
-                self.mode = PaletteMode::AddScript {
-                    editing_path: Some(script.path),
-                    title: script.title,
-                    description: script.description,
-                    command: body,
-                    is_multiline,
-                    mode: script.mode,
-                    timeout_secs: script.timeout_secs,
-                    needs_arg: script.needs_arg,
-                };
-                operation::focus(self.add_script_title_id.clone())
-            }
+            Message::OpenEditScript(script) => self.on_open_edit_script(script),
             Message::OpenScriptFile(path) => blocking_action(move || files::open_path(&path), None),
-            Message::AddScriptTitleChanged(val) => {
-                if let PaletteMode::AddScript { title, .. } = &mut self.mode {
-                    *title = val;
+            Message::DraftEdited(edit) => {
+                if let PaletteMode::AddScript(draft) = &mut self.mode {
+                    draft.apply(edit);
                 }
                 Task::none()
             }
-            Message::AddScriptDescChanged(val) => {
-                if let PaletteMode::AddScript { description, .. } = &mut self.mode {
-                    *description = val;
-                }
-                Task::none()
-            }
-            Message::AddScriptCommandChanged(val) => {
-                if let PaletteMode::AddScript { command, .. } = &mut self.mode {
-                    *command = val;
-                }
-                Task::none()
-            }
-            Message::AddScriptModeChanged(new_mode) => {
-                if let PaletteMode::AddScript { mode, .. } = &mut self.mode {
-                    *mode = new_mode;
-                }
-                Task::none()
-            }
-            Message::AddScriptTimeoutChanged(secs) => {
-                if let PaletteMode::AddScript { timeout_secs, .. } = &mut self.mode {
-                    *timeout_secs = secs;
-                }
-                Task::none()
-            }
-            Message::AddScriptToggleArg => {
-                if let PaletteMode::AddScript { needs_arg, .. } = &mut self.mode {
-                    *needs_arg = !*needs_arg;
-                }
-                Task::none()
-            }
-            Message::SaveNewScript => {
-                let PaletteMode::AddScript {
-                    editing_path,
-                    title,
-                    description,
-                    command,
-                    is_multiline,
-                    mode,
-                    timeout_secs,
-                    needs_arg,
-                } = self.mode.clone()
-                else {
-                    return Task::none();
-                };
-                if title.trim().is_empty() || (!is_multiline && command.trim().is_empty()) {
-                    self.set_toast("Title and command (or script path) are required", true);
-                    return Task::none();
-                }
-                let toast_title = title.trim().to_string();
-                let updated = editing_path.is_some();
-                Task::perform(
-                    async move {
-                        tokio::task::spawn_blocking(move || match editing_path {
-                            Some(path) => scripts::update_script(
-                                &path,
-                                &title,
-                                &description,
-                                (!is_multiline).then_some(command.as_str()),
-                                mode,
-                                needs_arg,
-                                timeout_secs,
-                            ),
-                            None => scripts::create_script(
-                                &title,
-                                &description,
-                                &command,
-                                mode,
-                                needs_arg,
-                                timeout_secs,
-                            ),
-                        })
-                        .await
-                        .map_err(|e| e.to_string())?
-                        .map_err(|e| e.to_string())
-                    },
-                    move |result| Message::ScriptSaved {
-                        title: toast_title.clone(),
-                        updated,
-                        result,
-                    },
-                )
-            }
+            Message::SaveNewScript => self.on_save_new_script(),
             Message::ScriptSaved {
                 title,
                 updated,
                 result,
-            } => match result {
-                Ok(_path) => {
-                    self.mode = PaletteMode::Search;
-                    self.filter = SearchFilter::Scripts;
-                    self.query.clear();
-                    self.selected_index = 0;
-                    self.reset_scroll_state();
-                    self.recompute_search();
-                    let verb = if updated { "Updated" } else { "Added" };
-                    self.set_toast(format!("{verb} script \"{title}\""), false);
-                    let reload = Task::perform(
-                        async {
-                            tokio::task::spawn_blocking(scripts::discover_scripts)
-                                .await
-                                .unwrap_or_default()
-                        },
-                        Message::ScriptsLoaded,
-                    );
-                    Task::batch([
-                        reload,
-                        self.sync_selection_target(true),
-                        operation::focus(self.search_input_id.clone()),
-                    ])
-                }
-                Err(err) => {
-                    self.set_toast(format!("Failed to save script: {err}"), true);
-                    Task::none()
-                }
-            },
+            } => self.on_script_saved(title, updated, result),
             Message::OpenScriptsFolder => {
                 let dir = fletch_core::config::scripts_dir();
                 blocking_action(
@@ -1523,24 +1140,7 @@ impl App {
                     result,
                 },
             ),
-            Message::ScriptDeleted { title, result } => match result {
-                Ok(()) => {
-                    self.set_toast(format!("Removed script \"{title}\""), false);
-                    let reload = Task::perform(
-                        async {
-                            tokio::task::spawn_blocking(scripts::discover_scripts)
-                                .await
-                                .unwrap_or_default()
-                        },
-                        Message::ScriptsLoaded,
-                    );
-                    Task::batch([reload, self.sync_selection_target(true)])
-                }
-                Err(err) => {
-                    self.set_toast(format!("Failed to delete script: {err}"), true);
-                    Task::none()
-                }
-            },
+            Message::ScriptDeleted { title, result } => self.on_script_deleted(title, result),
             Message::CopyScriptOutput => {
                 let Some(run) = &self.script_run else {
                     return Task::none();
@@ -1559,22 +1159,7 @@ impl App {
                 }
                 Task::none()
             }
-            Message::ResetKeybinds => {
-                let defaults = Config::default();
-                self.config.hotkey = defaults.hotkey;
-                self.config.clipboard_hotkey = defaults.clipboard_hotkey;
-                self.config.keybinds = Keybinds::default();
-                self.recording_keybind = None;
-                self.parsed_keybinds = ParsedKeybinds::from_config(&self.config);
-                self.save_config();
-                crate::hotkey::reload(
-                    &self.config.hotkey,
-                    &self.config.clipboard_hotkey,
-                    self.ipc_tx.clone(),
-                );
-                self.set_toast("Reset keybinds to defaults", false);
-                Task::none()
-            }
+            Message::ResetKeybinds => self.on_reset_keybinds(),
             Message::SetThemeMode(mode) => {
                 self.config.theme = mode;
                 self.refresh_theme();
@@ -1603,27 +1188,8 @@ impl App {
                 self.set_toast("Reloading apps, files & scripts…", false);
                 Task::batch(self.reload_all_tasks())
             }
-            Message::AppsLoaded(fp, apps) => {
-                self.apps_refresh_busy = false;
-                self.apps_fingerprint = fp;
-                self.apps = apps;
-                self.icon_cache.clear_failed();
-                self.recompute_search();
-                Task::batch([
-                    self.ensure_visible_icons(),
-                    self.sync_selection_target(true),
-                ])
-            }
-            Message::AppsRefreshed(Some((fp, apps))) => {
-                self.apps_refresh_busy = false;
-                self.apps_fingerprint = fp;
-                self.apps = apps;
-                self.icon_cache.clear_failed();
-                self.recompute_search();
-                Task::batch([
-                    self.ensure_visible_icons(),
-                    self.sync_selection_target(true),
-                ])
+            Message::AppsLoaded(fp, apps) | Message::AppsRefreshed(Some((fp, apps))) => {
+                self.on_apps_loaded(fp, apps)
             }
             Message::AppsRefreshed(None) => {
                 self.apps_refresh_busy = false;
@@ -1635,8 +1201,12 @@ impl App {
                 self.sync_selection_target(true)
             }
             Message::FilesLoaded(files) => {
-                self.files = files;
                 self.loading_files = false;
+                self.files_refresh_busy = false;
+                if self.files == files {
+                    return Task::none();
+                }
+                self.files = files;
                 self.recompute_search();
                 self.sync_selection_target(true)
             }
@@ -1669,69 +1239,8 @@ impl App {
                 }
                 Task::none()
             }
-            Message::ClipboardPollTick => {
-                if self.clipboard_poll_busy {
-                    self.clipboard_poll_again = true;
-                    return Task::none();
-                }
-                self.clipboard_poll_busy = true;
-                let last_id = self.last_polled_clip_id.clone();
-                let images_dir = clipboard::clipboard_images_dir();
-                Task::perform(
-                    async move {
-                        tokio::task::spawn_blocking(move || {
-                            clipboard::poll_os_clipboard(last_id.as_deref(), true, &images_dir)
-                        })
-                        .await
-                        .unwrap_or(PolledClipboard::Unchanged)
-                    },
-                    Message::ClipboardPolled,
-                )
-            }
-            Message::ClipboardPolled(polled) => {
-                self.clipboard_poll_busy = false;
-                let max_items = self.config.max_clipboard_items;
-                let changed = match polled {
-                    PolledClipboard::Unchanged => false,
-                    PolledClipboard::Text(t) => {
-                        let id = clipboard::text_id(&t);
-                        if self.last_polled_clip_id.as_deref() == Some(id.as_str()) {
-                            false
-                        } else {
-                            self.last_polled_clip_id = Some(id);
-                            self.clipboard.push_text(t, max_items)
-                        }
-                    }
-                    PolledClipboard::ImageDuplicate(id) => {
-                        if self.last_polled_clip_id.as_deref() == Some(id.as_str()) {
-                            false
-                        } else {
-                            self.last_polled_clip_id = Some(id.clone());
-                            self.clipboard.bump_id(&id).unwrap_or(false)
-                        }
-                    }
-                    PolledClipboard::ImageNew(item) => {
-                        self.last_polled_clip_id = Some(item.id.clone());
-                        self.clipboard.push_prepared_item(item, max_items)
-                    }
-                };
-                let mut tasks = Vec::new();
-                if changed {
-                    self.save_clipboard();
-                    self.recompute_clipboard_filter();
-                    if self.mode == PaletteMode::Clipboard {
-                        tasks.extend([
-                            self.sync_selection_target(false),
-                            self.ensure_clipboard_thumbnails(),
-                            self.ensure_clipboard_preview(),
-                        ]);
-                    }
-                }
-                if std::mem::take(&mut self.clipboard_poll_again) {
-                    tasks.push(self.update(Message::ClipboardPollTick));
-                }
-                Task::batch(tasks)
-            }
+            Message::ClipboardPollTick => self.on_clipboard_poll_tick(),
+            Message::ClipboardPolled(polled) => self.on_clipboard_polled(polled),
             Message::StopRunningScript => {
                 if let Some(run) = self.script_run.as_mut()
                     && let Some(cancel) = run.cancel.take()
@@ -1755,24 +1264,7 @@ impl App {
                 }
                 Task::none()
             }
-            Message::ScriptStdinSubmit => {
-                if let Some(run) = self.script_run.as_mut()
-                    && let Some(tx) = &run.stdin
-                {
-                    let mut payload = std::mem::take(&mut run.input).into_bytes();
-                    payload.push(b'\n');
-                    let _ = tx.send(payload);
-                    run.mask_input = false;
-                    run.follow_output = true;
-                    run.has_unseen_output = false;
-                    run.log_snap_pending = true;
-                    return Task::batch([
-                        operation::snap_to(self.script_log_scroll_id.clone(), RelativeOffset::END),
-                        operation::focus(self.script_stdin_id.clone()),
-                    ]);
-                }
-                Task::none()
-            }
+            Message::ScriptStdinSubmit => self.on_script_stdin_submit(),
             Message::ScriptStdinToggleMask => {
                 if let Some(run) = self.script_run.as_mut() {
                     run.mask_input = !run.mask_input;
@@ -1780,18 +1272,7 @@ impl App {
                 Task::none()
             }
             Message::SilentScriptFinished { title, result } => {
-                match result {
-                    Ok(output) if output.success => {
-                        self.set_toast(format!("{title} finished"), false);
-                    }
-                    Ok(output) => {
-                        self.set_toast(format!("{title} failed: {}", output.stderr.trim()), true);
-                    }
-                    Err(err) => {
-                        self.set_toast(format!("Script error: {err}"), true);
-                    }
-                }
-                Task::none()
+                self.on_silent_script_finished(title, result)
             }
             Message::ActionCompleted(res) => {
                 match res {
@@ -1801,47 +1282,7 @@ impl App {
                 }
                 Task::none()
             }
-            Message::AnimationFrame(now) => {
-                let dt = self
-                    .last_frame
-                    .map(|prev| (now - prev).as_secs_f32())
-                    .unwrap_or(1.0 / 120.0)
-                    .clamp(0.001, 0.05);
-                self.last_frame = Some(now);
-                let t = 1.0 - (-dt * 26.0_f32).exp();
-
-                let sel_diff = self.selection_target_y - self.selection_y;
-                if sel_diff.abs() <= 0.25 {
-                    self.selection_y = self.selection_target_y;
-                } else {
-                    self.selection_y += sel_diff * t;
-                }
-
-                let prev_scroll = self.scroll_y;
-                let scroll_diff = self.scroll_target_y - self.scroll_y;
-                if scroll_diff.abs() <= 0.25 {
-                    self.scroll_y = self.scroll_target_y;
-                } else {
-                    self.scroll_y += scroll_diff * t;
-                }
-
-                if !self.is_animating() {
-                    self.last_frame = None;
-                }
-
-                if (self.scroll_y - prev_scroll).abs() > 0.01 {
-                    self.track_programmatic_scroll(prev_scroll, self.scroll_y);
-                    operation::scroll_to(
-                        self.results_scroll_id.clone(),
-                        AbsoluteOffset {
-                            x: Some(0.0),
-                            y: Some(self.scroll_y),
-                        },
-                    )
-                } else {
-                    Task::none()
-                }
-            }
+            Message::AnimationFrame(now) => self.on_animation_frame(now),
             Message::ToastTick => {
                 if self
                     .toast
@@ -1852,20 +1293,7 @@ impl App {
                 }
                 Task::none()
             }
-            Message::Back => {
-                if self.recording_keybind.is_some() {
-                    self.recording_keybind = None;
-                    Task::none()
-                } else if self.mode != PaletteMode::Search {
-                    self.switch_mode(PaletteMode::Search)
-                } else if self.script_run.as_ref().is_some_and(|r| !r.running) {
-                    self.script_run = None;
-                    self.reset_scroll_state();
-                    self.sync_selection_target(true)
-                } else {
-                    self.hide_window()
-                }
-            }
+            Message::Back => self.on_back(),
         }
     }
 

@@ -44,6 +44,17 @@ fn clipboard_save_lock() -> Arc<AsyncMutex<()>> {
     save_lock(&LOCK)
 }
 
+pub(super) fn reload_scripts() -> Task<Message> {
+    Task::perform(
+        async {
+            tokio::task::spawn_blocking(scripts::discover_scripts)
+                .await
+                .unwrap_or_default()
+        },
+        Message::ScriptsLoaded,
+    )
+}
+
 pub(super) fn blocking_action<F, E>(f: F, success_msg: Option<String>) -> Task<Message>
 where
     F: FnOnce() -> Result<(), E> + Send + 'static,
@@ -64,6 +75,7 @@ where
 impl App {
     pub(super) fn reload_all_tasks(&mut self) -> Vec<Task<Message>> {
         self.apps_refresh_busy = true;
+        self.loading_files = true;
         vec![
             Task::perform(
                 async {
@@ -73,14 +85,7 @@ impl App {
                 },
                 |(fp, apps)| Message::AppsLoaded(fp, apps),
             ),
-            Task::perform(
-                async {
-                    tokio::task::spawn_blocking(scripts::discover_scripts)
-                        .await
-                        .unwrap_or_default()
-                },
-                Message::ScriptsLoaded,
-            ),
+            reload_scripts(),
             self.spawn_file_index(),
             Task::perform(
                 async {
@@ -94,8 +99,12 @@ impl App {
         ]
     }
 
+    pub(super) fn files_limit_reached(&self) -> bool {
+        self.files.len() >= self.config.max_indexed_files
+    }
+
     pub(super) fn spawn_file_index(&mut self) -> Task<Message> {
-        self.loading_files = true;
+        self.files_refresh_busy = true;
         let roots = self.config.file_search_roots.clone();
         let max_files = self.config.max_indexed_files;
         Task::perform(

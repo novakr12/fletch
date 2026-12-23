@@ -131,6 +131,10 @@ pub(super) fn view_search_body(app: &App, palette: Palette) -> Element<'_, Messa
                 "No custom scripts yet",
                 "Click + Add Script, run `fletch --add-script`, or drop any .sh/.py/.js file in ~/.config/fletch/scripts/",
             ),
+            SearchFilter::All | SearchFilter::Files if app.files_limit_reached() => (
+                "No matching results",
+                "Too many files to search them all. Raise max_indexed_files in the config file to include more.",
+            ),
             _ => (
                 "No matching results",
                 "Try a math expression, unit conversion, hex color, or !g query.",

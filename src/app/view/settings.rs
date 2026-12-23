@@ -127,9 +127,14 @@ pub(super) fn view_settings_body(app: &App, palette: Palette) -> Element<'_, Mes
             .style(theme::accent_button(palette))
             .on_press(Message::ReloadIndex),
         text(format!(
-            "{} apps · {} files · {} scripts",
+            "{} apps · {} files{} · {} scripts",
             app.apps.len(),
             app.files.len(),
+            if app.files_limit_reached() {
+                " (limit reached)"
+            } else {
+                ""
+            },
             app.scripts.len()
         ))
         .size(12)

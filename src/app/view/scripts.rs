@@ -1,4 +1,5 @@
 use super::rule;
+use crate::app::model::{DraftEdit, ScriptDraft};
 use crate::app::{App, Message, ScriptRunState};
 use crate::theme::{self, Palette};
 use fletch_core::scripts::ScriptMode;
@@ -6,34 +7,25 @@ use iced::font::{self, Font};
 use iced::widget::text::Wrapping;
 use iced::widget::{Column, button, column, container, row, scrollable, space, text, text_input};
 use iced::{Alignment, Element, Fill, Length, Padding};
-use std::path::Path;
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn view_add_script_body<'a>(
     app: &'a App,
     palette: Palette,
-    editing_path: Option<&'a Path>,
-    title: &'a str,
-    description: &'a str,
-    command: &'a str,
-    is_multiline: bool,
-    mode: ScriptMode,
-    timeout_secs: u64,
-    needs_arg: bool,
+    draft: &'a ScriptDraft,
 ) -> Element<'a, Message> {
     let title_row = column![
         text("Title").size(12).color(palette.muted),
-        text_input("e.g. System Update", title)
+        text_input("e.g. System Update", &draft.title)
             .id(app.add_script_title_id.clone())
-            .on_input(Message::AddScriptTitleChanged)
+            .on_input(|value| Message::DraftEdited(DraftEdit::Title(value)))
             .size(13)
             .padding([8, 10])
             .style(theme::form_input(palette)),
     ]
     .spacing(5);
 
-    let cmd_row: Element<'a, Message> = if is_multiline {
-        let line_count = command.lines().count();
+    let cmd_row: Element<'a, Message> = if draft.is_multiline {
+        let line_count = draft.command.lines().count();
         container(
             text(format!(
                 "Multi-line script ({line_count} lines) — saving here updates metadata and keeps your script body intact. Click Open File to edit the code."
@@ -48,8 +40,8 @@ pub(super) fn view_add_script_body<'a>(
     } else {
         column![
             text("Command or Script Path").size(12).color(palette.muted),
-            text_input("/path/to/script.sh or topgrade", command)
-                .on_input(Message::AddScriptCommandChanged)
+            text_input("/path/to/script.sh or topgrade", &draft.command)
+                .on_input(|value| Message::DraftEdited(DraftEdit::Command(value)))
                 .on_submit(Message::SaveNewScript)
                 .size(13)
                 .padding([8, 10])
@@ -61,15 +53,15 @@ pub(super) fn view_add_script_body<'a>(
 
     let desc_row = column![
         text("Description (optional)").size(12).color(palette.muted),
-        text_input("Short note shown under the title", description)
-            .on_input(Message::AddScriptDescChanged)
+        text_input("Short note shown under the title", &draft.description)
+            .on_input(|value| Message::DraftEdited(DraftEdit::Description(value)))
             .size(13)
             .padding([8, 10])
             .style(theme::form_input(palette)),
     ]
     .spacing(5);
 
-    let mode_help = match mode {
+    let mode_help = match draft.mode {
         ScriptMode::Interactive => {
             "Runs inside Fletch with a live PTY so you can type y/n replies or sudo passwords."
         }
@@ -84,20 +76,28 @@ pub(super) fn view_add_script_body<'a>(
                 .padding([5, 11])
                 .style(theme::pill_button(
                     palette,
-                    matches!(mode, ScriptMode::Full | ScriptMode::Compact)
+                    matches!(draft.mode, ScriptMode::Full | ScriptMode::Compact)
                 ))
-                .on_press(Message::AddScriptModeChanged(ScriptMode::Full)),
+                .on_press(Message::DraftEdited(DraftEdit::Mode(ScriptMode::Full))),
             button(text("Interactive").size(12))
                 .padding([5, 11])
-                .style(theme::pill_button(palette, mode == ScriptMode::Interactive))
-                .on_press(Message::AddScriptModeChanged(ScriptMode::Interactive)),
+                .style(theme::pill_button(
+                    palette,
+                    draft.mode == ScriptMode::Interactive
+                ))
+                .on_press(Message::DraftEdited(DraftEdit::Mode(
+                    ScriptMode::Interactive
+                ))),
             button(text("Silent").size(12))
                 .padding([5, 11])
-                .style(theme::pill_button(palette, mode == ScriptMode::Silent))
-                .on_press(Message::AddScriptModeChanged(ScriptMode::Silent)),
+                .style(theme::pill_button(
+                    palette,
+                    draft.mode == ScriptMode::Silent
+                ))
+                .on_press(Message::DraftEdited(DraftEdit::Mode(ScriptMode::Silent))),
             space().width(Fill),
             button(
-                text(if needs_arg {
+                text(if draft.needs_arg {
                     "Takes arg: Yes"
                 } else {
                     "Takes arg: No"
@@ -105,8 +105,8 @@ pub(super) fn view_add_script_body<'a>(
                 .size(12),
             )
             .padding([5, 10])
-            .style(theme::pill_button(palette, needs_arg))
-            .on_press(Message::AddScriptToggleArg),
+            .style(theme::pill_button(palette, draft.needs_arg))
+            .on_press(Message::DraftEdited(DraftEdit::ToggleArg)),
         ]
         .spacing(6)
         .align_y(Alignment::Center),
@@ -118,28 +118,28 @@ pub(super) fn view_add_script_body<'a>(
         text("Timeout").size(12).color(palette.muted).width(78),
         button(text("30s").size(12))
             .padding([5, 11])
-            .style(theme::pill_button(palette, timeout_secs == 30))
-            .on_press(Message::AddScriptTimeoutChanged(30)),
+            .style(theme::pill_button(palette, draft.timeout_secs == 30))
+            .on_press(Message::DraftEdited(DraftEdit::Timeout(30))),
         button(text("2m").size(12))
             .padding([5, 11])
-            .style(theme::pill_button(palette, timeout_secs == 120))
-            .on_press(Message::AddScriptTimeoutChanged(120)),
+            .style(theme::pill_button(palette, draft.timeout_secs == 120))
+            .on_press(Message::DraftEdited(DraftEdit::Timeout(120))),
         button(text("5m").size(12))
             .padding([5, 11])
-            .style(theme::pill_button(palette, timeout_secs == 300))
-            .on_press(Message::AddScriptTimeoutChanged(300)),
+            .style(theme::pill_button(palette, draft.timeout_secs == 300))
+            .on_press(Message::DraftEdited(DraftEdit::Timeout(300))),
         button(text("10m").size(12))
             .padding([5, 11])
-            .style(theme::pill_button(palette, timeout_secs == 600))
-            .on_press(Message::AddScriptTimeoutChanged(600)),
+            .style(theme::pill_button(palette, draft.timeout_secs == 600))
+            .on_press(Message::DraftEdited(DraftEdit::Timeout(600))),
     ]
     .spacing(6)
     .align_y(Alignment::Center);
 
-    if ![30, 120, 300, 600].contains(&timeout_secs) {
+    if ![30, 120, 300, 600].contains(&draft.timeout_secs) {
         timeout_row = timeout_row.push(
             container(
-                text(format!("{timeout_secs}s"))
+                text(format!("{}s", draft.timeout_secs))
                     .size(11)
                     .color(palette.muted),
             )
@@ -150,7 +150,7 @@ pub(super) fn view_add_script_body<'a>(
 
     let mut actions = row![
         button(
-            text(if editing_path.is_some() {
+            text(if draft.editing_path.is_some() {
                 "Save Changes"
             } else {
                 "Save Script"
@@ -169,12 +169,12 @@ pub(super) fn view_add_script_body<'a>(
     .spacing(8)
     .align_y(Alignment::Center);
 
-    if let Some(path) = editing_path {
+    if let Some(path) = &draft.editing_path {
         actions = actions.push(
             button(text("Open File").size(12))
                 .padding([6, 12])
                 .style(theme::subtle_button(palette))
-                .on_press(Message::OpenScriptFile(path.to_path_buf())),
+                .on_press(Message::OpenScriptFile(path.clone())),
         );
     }
 

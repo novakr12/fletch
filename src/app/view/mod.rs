@@ -20,27 +20,7 @@ pub fn render(app: &App) -> Element<'_, Message> {
         PaletteMode::Search => search::view_search_body(app, palette),
         PaletteMode::Clipboard => clipboard::view_clipboard_body(app, palette),
         PaletteMode::Settings => settings::view_settings_body(app, palette),
-        PaletteMode::AddScript {
-            editing_path,
-            title,
-            description,
-            command,
-            is_multiline,
-            mode,
-            timeout_secs,
-            needs_arg,
-        } => scripts::view_add_script_body(
-            app,
-            palette,
-            editing_path.as_deref(),
-            title,
-            description,
-            command,
-            *is_multiline,
-            *mode,
-            *timeout_secs,
-            *needs_arg,
-        ),
+        PaletteMode::AddScript(draft) => scripts::view_add_script_body(app, palette, draft),
         PaletteMode::ScriptArg { script, input } => {
             scripts::view_script_arg_body(palette, &script.title, &script.description, input)
         }
@@ -163,8 +143,8 @@ fn view_header(app: &App, palette: Palette) -> Element<'_, Message> {
         _ => {
             let label = match &app.mode {
                 PaletteMode::Settings => "Settings",
-                PaletteMode::AddScript { editing_path, .. } => {
-                    if editing_path.is_some() {
+                PaletteMode::AddScript(draft) => {
+                    if draft.editing_path.is_some() {
                         "Edit Script"
                     } else {
                         "New Script"
@@ -211,7 +191,7 @@ fn view_header(app: &App, palette: Palette) -> Element<'_, Message> {
             .color(palette.text)
             .width(Fill)
             .into(),
-        PaletteMode::AddScript { editing_path, .. } => text(if editing_path.is_some() {
+        PaletteMode::AddScript(draft) => text(if draft.editing_path.is_some() {
             "Edit Script"
         } else {
             "Add Script or Command"
@@ -330,7 +310,7 @@ fn view_footer(app: &App, palette: Palette) -> Element<'_, Message> {
             .spacing(12)
             .align_y(Alignment::Center)
             .into(),
-            PaletteMode::AddScript { .. } => text("Save to add to Scripts")
+            PaletteMode::AddScript(_) => text("Save to add to Scripts")
                 .size(11)
                 .color(palette.muted)
                 .into(),
