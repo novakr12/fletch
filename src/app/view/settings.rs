@@ -2,9 +2,10 @@ use crate::app::{App, Message};
 use crate::keybinds::KeybindTarget;
 use crate::theme::{self, ACCENT_PRESETS, Palette};
 use fletch_core::config::{self, ThemeMode};
+use fletch_core::updates::UpdateCheck;
 use iced::font::Font;
 use iced::widget::{Column, button, column, container, row, scrollable, space, text};
-use iced::{Alignment, Element, Fill, Padding};
+use iced::{Alignment, Element, Fill};
 
 fn keybind_row<'a>(app: &'a App, palette: Palette, target: KeybindTarget) -> Element<'a, Message> {
     let recording = app.recording_keybind == Some(target);
@@ -32,6 +33,56 @@ fn keybind_row<'a>(app: &'a App, palette: Palette, target: KeybindTarget) -> Ele
             .color(palette.text)
             .width(Fill),
         bind_btn,
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn version_row(app: &App, palette: Palette) -> Element<'_, Message> {
+    let detail = match &app.update_check {
+        UpdateCheck::Idle => String::new(),
+        UpdateCheck::Checking => " · Checking for updates…".to_string(),
+        UpdateCheck::UpToDate => " · You're up to date.".to_string(),
+        UpdateCheck::Available(version) => format!(" · Version {version} is out."),
+        UpdateCheck::Failed(err) => format!(" · {err}"),
+    };
+    let color = match &app.update_check {
+        UpdateCheck::Failed(_) => palette.danger,
+        _ => palette.muted,
+    };
+    let checking = app.update_check == UpdateCheck::Checking;
+
+    let mut buttons = row![].spacing(8).align_y(Alignment::Center);
+    if matches!(app.update_check, UpdateCheck::Available(_)) {
+        buttons = buttons.push(
+            button(text("Download").size(12))
+                .padding([6, 14])
+                .style(theme::accent_button(palette))
+                .on_press(Message::OpenDownloads),
+        );
+    }
+
+    let label = if checking {
+        "Checking…"
+    } else {
+        "Check for updates"
+    };
+    let check_btn = button(text(label).size(12))
+        .padding([6, 12])
+        .style(theme::subtle_button(palette));
+    buttons = buttons.push(if checking {
+        check_btn
+    } else {
+        check_btn.on_press(Message::CheckForUpdates)
+    });
+
+    row![
+        text(format!("Fletch v{}{detail}", env!("CARGO_PKG_VERSION")))
+            .size(12)
+            .color(color)
+            .width(Fill),
+        buttons,
     ]
     .spacing(8)
     .align_y(Alignment::Center)
@@ -233,13 +284,6 @@ pub(super) fn view_settings_body(app: &App, palette: Palette) -> Element<'_, Mes
         .width(Fill)
         .style(theme::preview_panel(palette));
 
-    let version_row = row![
-        text(format!("Fletch v{}", env!("CARGO_PKG_VERSION")))
-            .size(12)
-            .color(palette.muted),
-    ]
-    .padding(Padding::from([0, 2]));
-
     scrollable(
         column![
             theme_row,
@@ -248,7 +292,7 @@ pub(super) fn view_settings_body(app: &App, palette: Palette) -> Element<'_, Mes
             index_row,
             keybinds_box,
             info_box,
-            version_row,
+            version_row(app, palette),
         ]
         .spacing(16)
         .padding(20),

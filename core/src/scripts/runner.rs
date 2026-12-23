@@ -3,12 +3,14 @@ use std::fs;
 use std::io::{self, BufRead, BufReader};
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
 const STREAM_CHANNEL_CAPACITY: usize = 256;
+const OUTPUT_GRACE: Duration = Duration::from_secs(1);
 
 pub struct StreamingScript {
     pub events: mpsc::Receiver<ScriptEvent>,
@@ -79,37 +81,41 @@ pub async fn run_script(script: &ScriptCommand, arg: Option<&str>) -> io::Result
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
-    let out_task = tokio::spawn(async move {
-        match stdout_pipe {
-            Some(pipe) => read_capped_drain(pipe, MAX_OUTPUT_BYTES).await,
-            None => String::new(),
-        }
+    let stdout = Arc::new(Mutex::new(Vec::new()));
+    let stderr = Arc::new(Mutex::new(Vec::new()));
+    let out_task = stdout_pipe.map(|pipe| {
+        tokio::spawn(read_capped_drain(
+            pipe,
+            MAX_OUTPUT_BYTES,
+            Arc::clone(&stdout),
+        ))
     });
-    let err_task = tokio::spawn(async move {
-        match stderr_pipe {
-            Some(pipe) => read_capped_drain(pipe, MAX_OUTPUT_BYTES).await,
-            None => String::new(),
-        }
+    let err_task = stderr_pipe.map(|pipe| {
+        tokio::spawn(read_capped_drain(
+            pipe,
+            MAX_OUTPUT_BYTES,
+            Arc::clone(&stderr),
+        ))
     });
-    let out_abort = out_task.abort_handle();
-    let err_abort = err_task.abort_handle();
+    let readers = [out_task, err_task];
+    let aborts: Vec<_> = readers.iter().flatten().map(|t| t.abort_handle()).collect();
 
     let wait_future = async {
         let status = child.wait().await?;
-        let stdout = out_task.await.unwrap_or_default();
-        let stderr = err_task.await.unwrap_or_default();
+        wait_for_readers(readers).await;
         Ok::<ScriptOutput, io::Error>(ScriptOutput {
             success: status.success(),
-            stdout,
-            stderr,
+            stdout: captured_text(&stdout),
+            stderr: captured_text(&stderr),
         })
     };
 
     match tokio::time::timeout(Duration::from_secs(script.timeout_secs), wait_future).await {
         Ok(res) => res,
         Err(_) => {
-            out_abort.abort();
-            err_abort.abort();
+            for reader in aborts {
+                reader.abort();
+            }
             kill_tree(&mut child).await;
             Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -222,7 +228,9 @@ fn spawn_pty_stream(script: &ScriptCommand, arg: Option<&str>) -> io::Result<Str
 
     // Blocking reader thread with carry buffer so multi-byte UTF-8 never splits.
     let reader_tx = ev_tx.clone();
-    let reader_handle = std::thread::spawn(move || {
+    let (reader_done_tx, reader_done_rx) = oneshot::channel::<()>();
+    std::thread::spawn(move || {
+        let _done = reader_done_tx;
         let mut buf = [0u8; 4096];
         let mut carry = Vec::with_capacity(4100);
         loop {
@@ -231,10 +239,8 @@ fn spawn_pty_stream(script: &ScriptCommand, arg: Option<&str>) -> io::Result<Str
                 Ok(n) => {
                     carry.extend_from_slice(&buf[..n]);
                     let text = decode_utf8_streaming(&mut carry);
-                    if !text.is_empty()
-                        && reader_tx.blocking_send(ScriptEvent::Output(text)).is_err()
-                    {
-                        break;
+                    if !text.is_empty() {
+                        let _ = reader_tx.blocking_send(ScriptEvent::Output(text));
                     }
                 }
                 Err(err) => {
@@ -325,10 +331,7 @@ fn spawn_pty_stream(script: &ScriptCommand, arg: Option<&str>) -> io::Result<Str
         stdin_task.abort();
         drop(write_ctrl_tx);
 
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = reader_handle.join();
-        })
-        .await;
+        let _ = tokio::time::timeout(OUTPUT_GRACE, reader_done_rx).await;
         let _ = ev_tx.send(ScriptEvent::Finished { success, error }).await;
     });
 
@@ -445,12 +448,7 @@ fn spawn_pipe_stream(script: &ScriptCommand, arg: Option<&str>) -> io::Result<St
         if let Some(t) = stdin_task {
             t.abort();
         }
-        if let Some(t) = out_task {
-            let _ = t.await;
-        }
-        if let Some(t) = err_task {
-            let _ = t.await;
-        }
+        wait_for_readers([out_task, err_task]).await;
         let _ = ev_tx.send(ScriptEvent::Finished { success, error }).await;
     });
 
@@ -492,8 +490,8 @@ async fn stream_reader_chunks<R: tokio::io::AsyncRead + Unpin>(
             Ok(n) => {
                 carry.extend_from_slice(&buf[..n]);
                 let text = decode_utf8_streaming(&mut carry);
-                if !text.is_empty() && tx.send(ScriptEvent::Output(text)).await.is_err() {
-                    break;
+                if !text.is_empty() {
+                    let _ = tx.send(ScriptEvent::Output(text)).await;
                 }
             }
         }
@@ -573,13 +571,17 @@ fn build_std_command(path: &Path, interp: Option<&'static str>) -> std::process:
 
 /// Capture up to `limit` bytes and keep draining remaining output until EOF so
 /// the child process never receives `SIGPIPE` on large outputs.
-async fn read_capped_drain<R: tokio::io::AsyncRead + Unpin>(mut reader: R, limit: usize) -> String {
-    let mut captured = Vec::new();
+async fn read_capped_drain<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    limit: usize,
+    captured: Arc<Mutex<Vec<u8>>>,
+) {
     let mut buf = [0u8; 4096];
     loop {
         match reader.read(&mut buf).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
+                let mut captured = captured.lock().unwrap_or_else(PoisonError::into_inner);
                 if captured.len() < limit {
                     let keep = (limit - captured.len()).min(n);
                     captured.extend_from_slice(&buf[..keep]);
@@ -587,7 +589,20 @@ async fn read_capped_drain<R: tokio::io::AsyncRead + Unpin>(mut reader: R, limit
             }
         }
     }
+}
+
+fn captured_text(captured: &Mutex<Vec<u8>>) -> String {
+    let captured = captured.lock().unwrap_or_else(PoisonError::into_inner);
     String::from_utf8_lossy(&captured).into_owned()
+}
+
+async fn wait_for_readers(readers: [Option<tokio::task::JoinHandle<()>>; 2]) {
+    let _ = tokio::time::timeout(OUTPUT_GRACE, async {
+        for reader in readers.into_iter().flatten() {
+            let _ = reader.await;
+        }
+    })
+    .await;
 }
 
 #[cfg(test)]
@@ -728,6 +743,48 @@ mod tests {
         assert!(sent, "prompt was never seen: {lines:?}");
         assert!(lines.join("\n").contains("Hello world"), "got: {lines:?}");
         assert_eq!(finished, Some((true, None)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_program_left_in_the_background_does_not_hold_up_the_script() {
+        let dir = std::env::temp_dir().join(format!("fletch-scripts-bg-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create dir");
+        fs::write(
+            dir.join("bg.sh"),
+            "#!/bin/sh\n# @fletch.timeout 60\n(trap '' HUP; exec sleep 6) &\necho $!\n",
+        )
+        .expect("write script");
+        let mut script = discover_scripts_in(&dir).remove(0);
+        let mut pids = Vec::new();
+
+        let started = std::time::Instant::now();
+        let done = run_script(&script, None).await.expect("run");
+        assert!(done.success);
+        pids.push(done.stdout);
+
+        for mode in [ScriptMode::Full, ScriptMode::Interactive] {
+            script.mode = mode;
+            let mut stream = spawn_script_stream(&script, None).expect("spawn stream");
+            let mut out = String::new();
+            loop {
+                match stream.events.recv().await.expect("event") {
+                    ScriptEvent::Output(text) => out.push_str(&text),
+                    ScriptEvent::Finished { success, .. } => {
+                        assert!(success);
+                        break;
+                    }
+                }
+            }
+            pids.push(out);
+        }
+        assert!(started.elapsed() < Duration::from_secs(5));
+        for pid in pids {
+            let pid: i32 = pid.trim().parse().expect("pid");
+            assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "{pid} was stopped");
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

@@ -1,5 +1,5 @@
 pkgname=fletch
-pkgver=0.1.8
+pkgver=0.1.9
 pkgrel=1
 pkgdesc='Fast command palette, app launcher, clipboard hub, and script runner'
 arch=('x86_64' 'aarch64')
@@ -13,6 +13,7 @@ depends=(
 optdepends=(
   'wl-clipboard: Wayland clipboard integration'
   'xdg-utils: open files and URLs'
+  'curl: check for updates'
 )
 makedepends=('cargo')
 options=('!lto')

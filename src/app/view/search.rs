@@ -27,7 +27,7 @@ fn view_filter_strip(app: &App, palette: Palette) -> Element<'_, Message> {
     let count = app.cached_results.len() + usize::from(app.has_instant_card());
     tabs = tabs.push(
         text(format!("{count} results"))
-            .size(11)
+            .size(12)
             .color(palette.muted),
     );
     tabs = tabs.push(
@@ -89,7 +89,7 @@ pub(super) fn view_search_body(app: &App, palette: Palette) -> Element<'_, Messa
                 .on_press(Message::ReloadIndex),
             space().width(Fill),
             text(format!("{} scripts", app.scripts.len()))
-                .size(11)
+                .size(12)
                 .color(palette.muted),
         ]
         .spacing(8)

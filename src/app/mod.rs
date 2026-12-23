@@ -19,6 +19,7 @@ use fletch_core::frecency::FrecencyStore;
 use fletch_core::ipc::{self, IpcCommand};
 use fletch_core::scripts::{self, ScriptCommand, ScriptEvent, TerminalBuffer};
 use fletch_core::system::{self, MediaInfo, SystemCommand};
+use fletch_core::updates::{self, UpdateCheck};
 use fletch_core::windows::{self, WindowEntry};
 use iced::futures::channel::mpsc as futures_mpsc;
 use iced::futures::{SinkExt, Stream};
@@ -229,6 +230,9 @@ pub enum Message {
     ToggleCloseOnBlur,
     ToggleStartInTray,
     ReloadIndex,
+    CheckForUpdates,
+    UpdateChecked(UpdateCheck),
+    OpenDownloads,
     AppsLoaded(AppsFingerprint, Vec<AppEntry>),
     AppsRefreshed(Option<(AppsFingerprint, Vec<AppEntry>)>),
     WindowsLoaded(Vec<WindowEntry>),
@@ -321,6 +325,7 @@ pub struct App {
     pub(super) last_frame: Option<Instant>,
     pub(super) last_polled_clip_id: Option<String>,
     pub(super) hovered_script_row: Option<usize>,
+    pub(super) update_check: UpdateCheck,
 }
 
 impl App {
@@ -436,6 +441,7 @@ impl App {
             last_frame: None,
             last_polled_clip_id: None,
             hovered_script_row: None,
+            update_check: UpdateCheck::default(),
         };
         app.recompute_clipboard_filter();
 
@@ -1188,6 +1194,18 @@ impl App {
                 self.set_toast("Reloading apps, files & scripts…", false);
                 Task::batch(self.reload_all_tasks())
             }
+            Message::CheckForUpdates => {
+                self.update_check = UpdateCheck::Checking;
+                Task::perform(
+                    updates::check(env!("CARGO_PKG_VERSION")),
+                    Message::UpdateChecked,
+                )
+            }
+            Message::UpdateChecked(result) => {
+                self.update_check = result;
+                Task::none()
+            }
+            Message::OpenDownloads => blocking_action(|| bangs::open_url(updates::DOWNLOADS), None),
             Message::AppsLoaded(fp, apps) | Message::AppsRefreshed(Some((fp, apps))) => {
                 self.on_apps_loaded(fp, apps)
             }

@@ -479,13 +479,16 @@ pub fn update_script_in(
     }
     lines.push(String::new());
 
+    #[cfg(unix)]
+    let mut perms = fs::metadata(&canon_path)?.permissions();
     crate::write_file_atomic(&canon_path, lines.join("\n").as_bytes())?;
 
     #[cfg(unix)]
-    if ext.as_deref() == Some("sh") || shebang.is_some() {
+    {
         use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&canon_path)?.permissions();
-        perms.set_mode(perms.mode() | 0o755);
+        if ext.as_deref() == Some("sh") || shebang.is_some() {
+            perms.set_mode(perms.mode() | 0o100);
+        }
         fs::set_permissions(&canon_path, perms)?;
     }
 
@@ -710,6 +713,25 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(&sh_path).expect("meta").permissions().mode();
             assert_ne!(mode & 0o111, 0, "script should remain executable");
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&sh_path, fs::Permissions::from_mode(0o700)).expect("chmod");
+            update_script_in(
+                &dir,
+                &sh_path,
+                "New Title",
+                "New desc",
+                None,
+                ScriptMode::Full,
+                false,
+                60,
+            )
+            .expect("update private sh");
+            let mode = fs::metadata(&sh_path).expect("meta").permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "a private script should stay private");
         }
 
         let py_path = dir.join("multi.py");

@@ -9,6 +9,7 @@ pub mod fuzzy;
 pub mod ipc;
 pub mod scripts;
 pub mod system;
+pub mod updates;
 pub mod windows;
 
 use std::fs::{self, OpenOptions};

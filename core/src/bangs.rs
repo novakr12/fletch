@@ -130,9 +130,12 @@ pub fn match_direct_url(input: &str) -> Option<String> {
         return None;
     }
 
-    if (trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://"))
-        || (trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://"))
-    {
+    let starts_with = |scheme: &str| {
+        trimmed
+            .get(..scheme.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+    };
+    if starts_with("http://") || starts_with("https://") {
         let parsed = Url::parse(trimmed).ok()?;
         return matches!(parsed.scheme(), "http" | "https").then(|| parsed.to_string());
     }
@@ -243,6 +246,8 @@ mod tests {
         assert!(match_direct_url("notes.md").is_some());
         assert!(match_direct_url("file:///etc/passwd").is_none());
         assert!(match_direct_url("not a url").is_none());
+        assert!(match_direct_url("računaš").is_none());
+        assert!(match_direct_url("日本語のテスト").is_none());
         assert!(open_url("file:///etc/passwd").is_err());
         assert!(open_url("javascript:alert(1)").is_err());
     }

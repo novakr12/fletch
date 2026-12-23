@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           fletch
-Version:        0.1.8
+Version:        0.1.9
 Release:        1%{?dist}
 Summary:        Fast command palette, app launcher, clipboard hub, and script runner
 
@@ -23,6 +23,7 @@ BuildRequires:  zstd
 Requires:       hicolor-icon-theme
 Recommends:     wl-clipboard
 Recommends:     xdg-utils
+Recommends:     curl
 
 %description
 Fletch is a lightweight, local-first command palette built in Rust with iced
@@ -75,6 +76,11 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Fletch.svg
 
 %changelog
+* Wed Dec 23 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.9-1
+- Add a button that checks for new versions
+- Fix a crash when typing words with letters like č or š
+- Finish scripts that leave a program running, and keep file permissions when editing
+
 * Wed Dec 23 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.8-1
 - Find new files the next time the window opens
 - Say so when the file limit is reached
