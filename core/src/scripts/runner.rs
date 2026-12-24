@@ -869,7 +869,7 @@ mod tests {
         fs::create_dir_all(&dir).expect("create dir");
         fs::write(
             dir.join("bg.sh"),
-            "#!/bin/sh\n# @fletch.timeout 60\n(trap '' HUP; exec sleep 6) &\necho $!\n",
+            "#!/bin/sh\n# @fletch.timeout 60\ntrap '' HUP\nsleep 6 &\necho $!\n",
         )
         .expect("write script");
         let mut script = discover_scripts_in(&dir).remove(0);
