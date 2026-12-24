@@ -1,5 +1,8 @@
 use crate::now_unix_secs;
 
+const MAX_QUERY_LEN: usize = 500;
+const MAX_EXACT_INTEGER: f64 = 9_007_199_254_740_992.0;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstantResult {
     pub display: String,
@@ -13,7 +16,7 @@ pub struct InstantResult {
 /// or is just a plain short number (to avoid hijacking app/file search).
 pub fn evaluate(query: &str) -> Option<InstantResult> {
     let trimmed = query.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.len() > MAX_QUERY_LEN || trimmed.eq_ignore_ascii_case("e") {
         return None;
     }
 
@@ -38,11 +41,12 @@ fn format_number(value: f64) -> String {
     }
     let clean = if value.abs() < 1e-12 { 0.0 } else { value };
     let abs = clean.abs();
-    if abs >= 1e12 || (abs > 0.0 && abs < 1e-6) {
+    if abs > MAX_EXACT_INTEGER || (abs > 0.0 && abs < 1e-6) {
         let s = format!("{clean:.6e}");
         return s;
     }
-    let formatted = format!("{clean:.8}");
+    let places = if abs >= 1e12 { 3 } else { 8 };
+    let formatted = format!("{clean:.places$}");
     let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
     if trimmed == "-0" || trimmed.is_empty() {
         "0".to_string()
@@ -468,6 +472,17 @@ fn convert_temperature(value: f64, from_id: f64, to_id: f64) -> f64 {
     }
 }
 
+fn parse_quantity(raw: &str) -> Option<f64> {
+    let is_decimal_comma = raw.split_once(',').is_some_and(|(whole, rest)| {
+        let whole = whole.trim_start_matches(['+', '-']);
+        let group = rest.split('.').next().unwrap_or(rest);
+        !rest.contains(',') && (group.len() != 3 || whole.len() > 3 || whole.starts_with('0'))
+    });
+    raw.replace(',', if is_decimal_comma { "." } else { "" })
+        .parse()
+        .ok()
+}
+
 fn eval_unit_conversion(input: &str) -> Option<InstantResult> {
     let tokens: Vec<&str> = input.split_whitespace().collect();
     let (num_str, from_str, to_str) = match tokens.as_slice() {
@@ -486,7 +501,7 @@ fn eval_unit_conversion(input: &str) -> Option<InstantResult> {
         _ => return None,
     };
 
-    let value = num_str.replace(',', "").parse::<f64>().ok()?;
+    let value = parse_quantity(num_str)?;
     if !value.is_finite() {
         return None;
     }
@@ -742,12 +757,12 @@ impl Parser {
                 Token::Plus => {
                     self.pos += 1;
                     self.interesting = true;
-                    left += self.parse_term()?;
+                    left += self.parse_addend(left)?;
                 }
                 Token::Minus => {
                     self.pos += 1;
                     self.interesting = true;
-                    left -= self.parse_term()?;
+                    left -= self.parse_addend(left)?;
                 }
                 _ => break,
             }
@@ -755,8 +770,26 @@ impl Parser {
         Some(left)
     }
 
+    fn parse_addend(&mut self, total: f64) -> Option<f64> {
+        let first = self.parse_unary()?;
+        let is_percent = matches!(self.peek(), Some(Token::Percent))
+            && matches!(
+                self.tokens.get(self.pos + 1),
+                None | Some(Token::Plus | Token::Minus | Token::RParen)
+            );
+        if is_percent {
+            self.pos += 1;
+            return Some(total * first / 100.0);
+        }
+        self.parse_term_from(first)
+    }
+
     fn parse_term(&mut self) -> Option<f64> {
-        let mut left = self.parse_unary()?;
+        let first = self.parse_unary()?;
+        self.parse_term_from(first)
+    }
+
+    fn parse_term_from(&mut self, mut left: f64) -> Option<f64> {
         while let Some(tok) = self.peek() {
             match tok {
                 Token::Star => {
@@ -1008,5 +1041,101 @@ mod tests {
         assert_eq!(ts.display, "2023-11-14T22:13:20Z");
         let ts_ms = evaluate("1700000000000").expect("unix ms");
         assert!(ts_ms.display.starts_with("2023-11-14T22:13:20Z"));
+    }
+
+    #[test]
+    fn commas_are_decimal_or_thousands() {
+        assert_eq!(
+            evaluate("1,5 km to m").expect("decimal comma").display,
+            "1500 m"
+        );
+        assert_eq!(
+            evaluate("0,5 kg to g").expect("decimal mass").display,
+            "500 g"
+        );
+        assert_eq!(
+            evaluate("0,125 km to m")
+                .expect("three digit decimal")
+                .display,
+            "125 m"
+        );
+        assert_eq!(
+            evaluate("1234,567 km to m")
+                .expect("decimal after four digits")
+                .display,
+            "1234567 m"
+        );
+        assert_eq!(
+            evaluate("-0,125 km to m")
+                .expect("negative decimal")
+                .display,
+            "-125 m"
+        );
+        assert_eq!(evaluate("1,5km to m").expect("no space").display, "1500 m");
+        assert_eq!(
+            evaluate("1,500 m to km").expect("thousands").display,
+            "1.5 km"
+        );
+        assert_eq!(
+            evaluate("1,500.5 m to mm").expect("mixed").display,
+            "1500500 mm"
+        );
+        assert_eq!(
+            evaluate("1,234,567 m to km").expect("grouped").display,
+            "1234.567 km"
+        );
+        assert!(evaluate("1,5.3 km to m").is_none());
+    }
+
+    #[test]
+    fn percent_in_a_chain_uses_the_running_total() {
+        assert_eq!(evaluate("100 + 10% + 5").expect("chain add").display, "115");
+        assert_eq!(evaluate("50 + 8% + 5").expect("chain small").display, "59");
+        assert_eq!(evaluate("100 - 10% - 5").expect("chain sub").display, "85");
+        assert_eq!(
+            evaluate("100 + 10% + 10%").expect("chain twice").display,
+            "121"
+        );
+        assert_eq!(evaluate("100 + 10%").expect("plain pct").display, "110");
+        assert_eq!(
+            evaluate("(100 + 10%) * 2").expect("pct in parens").display,
+            "220"
+        );
+        assert_eq!(evaluate("10 % -3").expect("mod negative").display, "1");
+        assert_eq!(evaluate("100 + 10 % 3").expect("mod in sum").display, "101");
+    }
+
+    #[test]
+    fn whole_numbers_are_shown_in_full() {
+        assert_eq!(
+            evaluate("123456789 * 98765").expect("big product").display,
+            (123_456_789_u64 * 98_765).to_string()
+        );
+        assert_eq!(
+            evaluate("0xFFFFFFFFFFFF").expect("hex big").display,
+            "281474976710655"
+        );
+        assert_eq!(
+            evaluate("1 tb to b").expect("terabyte").display,
+            "1000000000000 B"
+        );
+        assert_eq!(
+            evaluate("2 ^ 53").expect("exact power").display,
+            "9007199254740992"
+        );
+        assert!(evaluate("2 ^ 60").expect("sci power").display.contains('e'));
+        assert_eq!(
+            evaluate("1000000000000 + 10%").expect("big pct").display,
+            "1100000000000"
+        );
+    }
+
+    #[test]
+    fn lone_e_and_very_long_input_are_ignored() {
+        assert!(evaluate("e").is_none());
+        assert!(evaluate("E").is_none());
+        assert!(evaluate("e * 2").is_some());
+        assert!(evaluate(&"(".repeat(20_000)).is_none());
+        assert!(evaluate(&format!("1{}", " + 1".repeat(200))).is_none());
     }
 }

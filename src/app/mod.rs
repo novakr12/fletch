@@ -8,12 +8,12 @@ use crate::icons::{self, IconCache};
 use crate::keybinds::{self, KeyChord, KeybindTarget, ParsedKeybinds, RecordOutcome};
 use crate::theme::{self, Palette};
 use crate::tray::TrayEvent;
-use actions::blocking_action;
+use actions::{blocking_action, named_action};
 use fletch_core::apps::{self, AppEntry, AppsFingerprint};
 use fletch_core::bangs::{self, BangMatch};
 use fletch_core::calc::{self, InstantResult};
 use fletch_core::clipboard::{self, ClipboardHistory, PolledClipboard};
-use fletch_core::config::{Config, ThemeMode};
+use fletch_core::config::{self, Config, ConfigFile, ThemeMode};
 use fletch_core::files::{self, FileEntry};
 use fletch_core::frecency::FrecencyStore;
 use fletch_core::ipc::{self, IpcCommand};
@@ -32,7 +32,7 @@ use iced::widget::{
 use iced::{Element, Subscription, Task, Theme, stream, window};
 use model::{
     DraftEdit, PaletteMode, RankedItem, ScriptDraft, SearchFilter, SearchItem, delete_confirmed,
-    rank_results,
+    is_file_name_query, rank_results,
 };
 use scroll::{reconcile_results_scrolled, reconcile_script_log_scrolled};
 use std::path::PathBuf;
@@ -51,6 +51,10 @@ pub(super) const SEARCH_LIST_PAD_Y: f32 = 4.0;
 pub(super) const CLIP_LIST_PAD_Y: f32 = 2.0;
 const BLUR_GRACE_MS: u128 = 350;
 const TOAST_TTL_SECS: u64 = 3;
+#[cfg(target_os = "linux")]
+const WATCH_START_LIMIT: Duration = Duration::from_secs(2);
+#[cfg(target_os = "linux")]
+const WATCH_RESTART_PAUSE: Duration = Duration::from_secs(2);
 const LOG_PAGE_SCROLL: f32 = 300.0;
 pub(super) const MAX_CACHED_ICONS: usize = 128;
 pub(super) const MAX_CACHED_CLIP_THUMBS: usize = 48;
@@ -64,6 +68,7 @@ pub struct ScriptRunState {
     pub interactive: bool,
     pub input: String,
     pub mask_input: bool,
+    pub input_hidden: bool,
     pub stdin: Option<mpsc::UnboundedSender<Vec<u8>>>,
     pub success: Option<bool>,
     pub error: Option<String>,
@@ -132,15 +137,25 @@ fn build_external_stream() -> impl Stream<Item = Message> + use<> {
 fn build_clipboard_stream() -> impl Stream<Item = Message> + use<> {
     stream::channel(4, move |mut tx: futures_mpsc::Sender<Message>| async move {
         #[cfg(target_os = "linux")]
-        if let Some(mut child) = clipboard::spawn_wayland_watcher()
-            && let Some(stdout) = child.stdout.take()
         {
             use tokio::io::{AsyncBufReadExt, BufReader};
-            let mut changes = BufReader::new(stdout).lines();
-            while let Ok(Some(_)) = changes.next_line().await {
-                if tx.send(Message::ClipboardPollTick).await.is_err() {
+            let mut has_worked = false;
+            while let Some(mut child) = clipboard::spawn_wayland_watcher()
+                && let Some(stdout) = child.stdout.take()
+            {
+                let started = Instant::now();
+                let mut changes = BufReader::new(stdout).lines();
+                while let Ok(Some(_)) = changes.next_line().await {
+                    has_worked = true;
+                    if tx.send(Message::ClipboardPollTick).await.is_err() {
+                        return;
+                    }
+                }
+                if !has_worked && started.elapsed() < WATCH_START_LIMIT {
+                    let _ = tx.send(Message::ClipboardWatchUnsupported).await;
                     return;
                 }
+                tokio::time::sleep(WATCH_RESTART_PAUSE).await;
             }
         }
         let mut interval = tokio::time::interval(Duration::from_millis(1_200));
@@ -172,6 +187,7 @@ fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
 #[derive(Debug, Clone)]
 pub enum Message {
     External(ExternalEvent),
+    OpenWindow,
     WindowOpened(window::Id),
     WindowClosed(window::Id),
     WindowUnfocused(window::Id),
@@ -215,6 +231,7 @@ pub enum Message {
         result: Result<PathBuf, String>,
     },
     OpenScriptsFolder,
+    AskDeleteScript(PathBuf, String),
     DeleteScript(PathBuf, String),
     ScriptDeleted {
         title: String,
@@ -247,6 +264,8 @@ pub enum Message {
     },
     ClipboardPollTick,
     ClipboardPolled(PolledClipboard),
+    #[cfg(target_os = "linux")]
+    ClipboardWatchUnsupported,
     StopRunningScript,
     CloseScriptRun,
     ScriptStdinChanged(String),
@@ -266,11 +285,36 @@ pub enum Message {
 pub struct Toast {
     pub text: String,
     pub is_error: bool,
-    pub expires_at: Instant,
+    pub expires_at: Option<Instant>,
+}
+
+impl Toast {
+    fn new(text: String, is_error: bool, waits_for_window: bool) -> Self {
+        let mut toast = Self {
+            text,
+            is_error,
+            expires_at: None,
+        };
+        if !waits_for_window {
+            toast.start_timer();
+        }
+        toast
+    }
+
+    fn start_timer(&mut self) {
+        self.expires_at
+            .get_or_insert_with(|| Instant::now() + Duration::from_secs(TOAST_TTL_SECS));
+    }
+
+    fn has_expired(&self, now: Instant) -> bool {
+        self.expires_at.is_some_and(|at| now >= at)
+    }
 }
 
 pub struct App {
     pub(super) config: Config,
+    config_file: ConfigFile,
+    config_error: Option<String>,
     pub(super) parsed_keybinds: ParsedKeybinds,
     pub(super) recording_keybind: Option<KeybindTarget>,
     ipc_tx: mpsc::UnboundedSender<IpcCommand>,
@@ -300,12 +344,14 @@ pub struct App {
     pub(super) bang_match: Option<BangMatch>,
     pub(super) direct_url: Option<String>,
     pub(super) window_id: Option<window::Id>,
+    open_pending: bool,
     pub(super) opened_at: Option<Instant>,
     pub(super) toast: Option<Toast>,
     pub(super) loading_files: bool,
     files_refresh_busy: bool,
     pub(super) clipboard_poll_busy: bool,
     clipboard_poll_again: bool,
+    pub(super) clipboard_live: bool,
     pub(super) system_dark: bool,
     pub(super) search_input_id: Id,
     pub(super) script_arg_input_id: Id,
@@ -331,7 +377,11 @@ pub struct App {
 
 impl App {
     pub fn boot(start_hidden: bool, initial_mode: PaletteMode) -> (Self, Task<Message>) {
-        let config = Config::load();
+        let mut config_file = ConfigFile::new(config::config_path());
+        let (config, config_error) = match config_file.sync(&Config::default()) {
+            Ok(config) => (config, None),
+            Err(err) => (Config::default(), Some(actions::config_error_text(&err))),
+        };
         let parsed_keybinds = ParsedKeybinds::from_config(&config);
         let frecency = FrecencyStore::load();
         let clipboard = ClipboardHistory::load();
@@ -342,6 +392,18 @@ impl App {
 
         let (ext_tx, ext_rx) = mpsc::unbounded_channel::<ExternalEvent>();
         store_external_rx(ext_rx);
+
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let ext_for_signal = ext_tx.clone();
+            tokio::spawn(async move {
+                if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+                    terminate.recv().await;
+                    let _ = ext_for_signal.send(ExternalEvent::Shutdown);
+                }
+            });
+        }
 
         // Wire IPC server (Unix socket on Linux, loopback TCP on Windows).
         let (ipc_tx, mut ipc_rx) = mpsc::unbounded_channel::<IpcCommand>();
@@ -388,6 +450,8 @@ impl App {
 
         let mut app = Self {
             config,
+            config_file,
+            config_error,
             parsed_keybinds,
             recording_keybind: None,
             ipc_tx,
@@ -417,12 +481,14 @@ impl App {
             bang_match: None,
             direct_url: None,
             window_id: None,
+            open_pending: false,
             opened_at: None,
             toast: None,
             loading_files: true,
             files_refresh_busy: false,
             clipboard_poll_busy: false,
             clipboard_poll_again: false,
+            clipboard_live: true,
             system_dark,
             search_input_id: Id::new("fletch-search-input"),
             script_arg_input_id: Id::new("fletch-script-arg-input"),
@@ -446,6 +512,9 @@ impl App {
             update_check: UpdateCheck::default(),
         };
         app.recompute_clipboard_filter();
+        if let Some(text) = app.config_error.clone() {
+            app.set_toast(text, true);
+        }
 
         let mut tasks = app.reload_all_tasks();
         if !start_hidden {
@@ -497,7 +566,7 @@ impl App {
                 _ => None,
             }),
         ];
-        if self.toast.is_some() {
+        if self.toast.as_ref().is_some_and(|t| t.expires_at.is_some()) {
             subs.push(time::every(Duration::from_millis(500)).map(|_| Message::ToastTick));
         }
         if self.is_animating() {
@@ -554,6 +623,9 @@ impl App {
             self.clipboard.items.len(),
             self.config.max_results,
         );
+        if is_file_name_query(&self.query, self.filter, &self.cached_results) {
+            self.direct_url = None;
+        }
         let max_idx = self.total_selectable().saturating_sub(1);
         if self.mode == PaletteMode::Search && self.selected_index > max_idx {
             self.selected_index = max_idx;
@@ -618,8 +690,20 @@ impl App {
         }
     }
 
+    fn open_window(&mut self) -> Task<Message> {
+        let (id, opened) = window::open(Self::window_settings());
+        self.window_id = Some(id);
+        opened.map(Message::WindowOpened)
+    }
+
     fn show_window(&mut self, target_mode: Option<PaletteMode>) -> Task<Message> {
-        if let Some(mode) = target_mode {
+        let known_error = self.config_error.clone();
+        if let Err(text) = self.sync_config()
+            && known_error.as_ref() != Some(&text)
+        {
+            self.set_toast(text, true);
+        }
+        if let Some(mode) = self.mode.next_mode(target_mode) {
             self.mode = mode;
             self.reset_scroll_state();
             if matches!(self.mode, PaletteMode::Search | PaletteMode::Clipboard) {
@@ -675,10 +759,18 @@ impl App {
 
         let win_task = if let Some(id) = self.window_id {
             Task::batch([window::gain_focus(id), self.focus_main_input()])
+        } else if self.clipboard_live {
+            self.open_window()
+        } else if self.open_pending {
+            Task::none()
         } else {
-            let (id, opened) = window::open(Self::window_settings());
-            self.window_id = Some(id);
-            opened.map(Message::WindowOpened)
+            self.open_pending = true;
+            let read = if self.clipboard_poll_busy {
+                Task::none()
+            } else {
+                self.on_clipboard_poll_tick()
+            };
+            read.chain(Task::done(Message::OpenWindow))
         };
 
         let snap_task = self.sync_selection_target(true);
@@ -687,6 +779,7 @@ impl App {
 
     pub(super) fn hide_window(&mut self) -> Task<Message> {
         self.opened_at = None;
+        self.open_pending = false;
         self.recording_keybind = None;
         self.hovered_script_row = None;
         self.reset_scroll_state();
@@ -705,11 +798,8 @@ impl App {
     }
 
     fn set_toast(&mut self, text: impl Into<String>, is_error: bool) {
-        self.toast = Some(Toast {
-            text: text.into(),
-            is_error,
-            expires_at: Instant::now() + std::time::Duration::from_secs(TOAST_TTL_SECS),
-        });
+        let waits_for_window = is_error && self.window_id.is_none();
+        self.toast = Some(Toast::new(text.into(), is_error, waits_for_window));
     }
 
     pub(super) fn interactive_script_running(&self) -> bool {
@@ -786,7 +876,7 @@ impl App {
         target.set(&mut self.config, formatted.clone());
         self.recording_keybind = None;
         self.parsed_keybinds = ParsedKeybinds::from_config(&self.config);
-        self.save_config();
+        let saved = self.save_config();
         if target.is_global() {
             crate::hotkey::reload(
                 &self.config.hotkey,
@@ -794,7 +884,9 @@ impl App {
                 self.ipc_tx.clone(),
             );
         }
-        self.set_toast(format!("Updated {} to {formatted}", target.label()), false);
+        if saved {
+            self.set_toast(format!("Updated {} to {formatted}", target.label()), false);
+        }
     }
 
     fn selected_script(&self) -> Option<&ScriptCommand> {
@@ -1043,6 +1135,13 @@ impl App {
             Message::External(ExternalEvent::Script(run_id, ev)) => {
                 self.on_script_event(run_id, ev)
             }
+            Message::OpenWindow => {
+                if std::mem::take(&mut self.open_pending) && self.window_id.is_none() {
+                    self.open_window()
+                } else {
+                    Task::none()
+                }
+            }
             Message::WindowOpened(id) => self.on_window_opened(id),
             Message::WindowClosed(id) => {
                 if self.window_id == Some(id) {
@@ -1082,7 +1181,8 @@ impl App {
             }
             Message::RevealFile(path) => {
                 let hide = self.hide_window();
-                let reveal = blocking_action(move || files::reveal_in_folder(&path), None);
+                let failed = format!("Couldn't reveal {}", path.display());
+                let reveal = named_action(failed, move || files::reveal_in_folder(&path), None);
                 Task::batch([reveal, hide])
             }
             Message::ClipboardFocus(idx) => {
@@ -1158,6 +1258,13 @@ impl App {
                     None,
                 )
             }
+            Message::AskDeleteScript(path, title) => {
+                if delete_confirmed(&mut self.pending_delete, &path, Instant::now()) {
+                    return self.update(Message::DeleteScript(path, title));
+                }
+                self.set_toast(format!("Click Del again to delete \"{title}\""), true);
+                Task::none()
+            }
             Message::DeleteScript(path, title) => Task::perform(
                 async move {
                     tokio::task::spawn_blocking(move || scripts::delete_script(&path))
@@ -1215,7 +1322,10 @@ impl App {
             Message::ReloadIndex => {
                 self.icon_cache.clear_failed();
                 self.clip_thumbs.clear_failed();
-                self.set_toast("Reloading apps, files & scripts…", false);
+                match self.sync_config() {
+                    Ok(()) => self.set_toast("Reloading apps, files & scripts…", false),
+                    Err(text) => self.set_toast(text, true),
+                }
                 Task::batch(self.reload_all_tasks())
             }
             Message::CheckForUpdates => {
@@ -1283,6 +1393,11 @@ impl App {
             }
             Message::ClipboardPollTick => self.on_clipboard_poll_tick(),
             Message::ClipboardPolled(polled) => self.on_clipboard_polled(polled),
+            #[cfg(target_os = "linux")]
+            Message::ClipboardWatchUnsupported => {
+                self.clipboard_live = false;
+                Task::none()
+            }
             Message::StopRunningScript => {
                 if let Some(run) = self.script_run.as_mut()
                     && let Some(cancel) = run.cancel.take()
@@ -1329,7 +1444,7 @@ impl App {
                 if self
                     .toast
                     .as_ref()
-                    .is_some_and(|t| Instant::now() >= t.expires_at)
+                    .is_some_and(|t| t.has_expired(Instant::now()))
                 {
                     self.toast = None;
                 }
@@ -1341,5 +1456,22 @@ impl App {
 
     pub fn view(&self, _id: window::Id) -> Element<'_, Message> {
         view::render(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_toast_that_waits_for_the_window_expires_only_after_it_is_shown() {
+        let later = Instant::now() + Duration::from_secs(60);
+        assert!(Toast::new("Copied".to_string(), false, false).has_expired(later));
+
+        let mut waiting = Toast::new("Backup failed".to_string(), true, true);
+        assert!(!waiting.has_expired(later));
+        waiting.start_timer();
+        assert!(!waiting.has_expired(Instant::now()));
+        assert!(waiting.has_expired(later));
     }
 }

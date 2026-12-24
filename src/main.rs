@@ -151,7 +151,7 @@ fn main() -> iced::Result {
         }
     };
 
-    iced::daemon(
+    let result = iced::daemon(
         move || App::boot(start_hidden, initial_mode.clone()),
         App::update,
         App::view,
@@ -160,7 +160,10 @@ fn main() -> iced::Result {
     .theme(App::theme)
     .subscription(App::subscription)
     .antialiasing(true)
-    .run()
+    .run();
+    #[cfg(unix)]
+    scripts::stop_running_scripts();
+    result
 }
 
 #[cfg(test)]

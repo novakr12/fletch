@@ -7,6 +7,8 @@ After=graphical-session.target
 ExecStart=/usr/bin/fletch --daemon
 Restart=on-failure
 RestartSec=2
+KillMode=process
+OOMPolicy=continue
 
 [Install]
 WantedBy=graphical-session.target

@@ -24,6 +24,19 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.1.11" date="2026-12-24">
+      <description>
+        <ul>
+          <li>Quitting or restarting Fletch no longer closes the apps you opened from it.</li>
+          <li>Interactive scripts have no time limit unless you set one, and Del asks for a second click.</li>
+          <li>Changes you make in config.json are kept, and mistakes in it are shown.</li>
+          <li>Pictures copied in a browser are saved as pictures.</li>
+          <li>The calculator handles decimal commas, percent chains and big numbers.</li>
+          <li>Typing the full name of a file opens the file, not a website.</li>
+          <li>On GNOME, reading the clipboard no longer takes the keyboard focus.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.10" date="2026-12-24">
       <description>
         <ul>

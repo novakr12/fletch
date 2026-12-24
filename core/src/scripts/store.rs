@@ -1,4 +1,6 @@
-use super::{DEFAULT_TIMEOUT_SECS, MAX_METADATA_LINES, ScriptCommand, ScriptMode};
+use super::{
+    DEFAULT_TIMEOUT_SECS, MAX_METADATA_LINES, ScriptCommand, ScriptMode, default_timeout_secs,
+};
 use crate::config::scripts_dir;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -59,7 +61,7 @@ pub fn parse_script_metadata(content: &str, path: &Path) -> Option<ScriptCommand
     let mut description = String::new();
     let mut mode = ScriptMode::Compact;
     let mut needs_arg = false;
-    let mut timeout_secs = DEFAULT_TIMEOUT_SECS;
+    let mut timeout_secs: Option<u64> = None;
     let mut saw_directive = false;
 
     for line in content.lines().take(MAX_METADATA_LINES) {
@@ -88,7 +90,7 @@ pub fn parse_script_metadata(content: &str, path: &Path) -> Option<ScriptCommand
             }
             "timeout" => {
                 if let Ok(secs) = value.parse::<u64>() {
-                    timeout_secs = secs.clamp(1, 3_600);
+                    timeout_secs = Some(secs.min(3_600));
                 }
             }
             _ => {}
@@ -115,7 +117,7 @@ pub fn parse_script_metadata(content: &str, path: &Path) -> Option<ScriptCommand
         mode,
         path: path.to_path_buf(),
         needs_arg,
-        timeout_secs,
+        timeout_secs: timeout_secs.unwrap_or_else(|| default_timeout_secs(mode)),
     })
 }
 
@@ -253,7 +255,7 @@ fn build_script_header(
         ScriptMode::Full => "full",
         ScriptMode::Interactive => "interactive",
     };
-    let timeout = timeout_secs.clamp(1, 3_600);
+    let timeout = timeout_secs.min(3_600);
     let mut lines = Vec::new();
     if let Some(sb) = shebang {
         lines.push(sanitize_header_value(sb));
@@ -630,6 +632,7 @@ mod tests {
         let content = "#!/usr/bin/env bash\n# @fletch.title Topgrade\n# @fletch.mode interactive\n";
         let parsed = parse_script_metadata(content, Path::new("/tmp/topgrade.sh")).expect("parse");
         assert_eq!(parsed.mode, ScriptMode::Interactive);
+        assert_eq!(parsed.timeout_secs, 0);
 
         let compat = "#!/usr/bin/env bash\n# @fletch.title Old\n# @fletch.mode terminal\n";
         let parsed_old = parse_script_metadata(compat, Path::new("/tmp/old.sh")).expect("parse");
@@ -650,6 +653,41 @@ mod tests {
         assert!(!inside.exists());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn zero_timeout_means_no_limit_in_headers() {
+        let full = "# @fletch.mode full\n# @fletch.timeout 0\n";
+        let parsed_full =
+            parse_script_metadata(full, Path::new("/tmp/full.sh")).expect("parse full");
+        assert_eq!(parsed_full.timeout_secs, 0);
+
+        let interactive = "# @fletch.mode interactive\n# @fletch.timeout 45\n";
+        let parsed_interactive =
+            parse_script_metadata(interactive, Path::new("/tmp/inter.sh")).expect("parse inter");
+        assert_eq!(parsed_interactive.timeout_secs, 45);
+
+        let huge = "# @fletch.timeout 99999\n";
+        let parsed_huge =
+            parse_script_metadata(huge, Path::new("/tmp/huge.sh")).expect("parse huge");
+        assert_eq!(parsed_huge.timeout_secs, 3_600);
+
+        let dir = temp_dir("nolimit");
+        let path = create_script_in(
+            &dir,
+            "No Limit",
+            "Run forever",
+            "echo ok",
+            ScriptMode::Interactive,
+            false,
+            0,
+        )
+        .expect("create script");
+        let content = fs::read_to_string(&path).expect("read");
+        assert!(content.contains("@fletch.timeout 0"));
+        let meta = parse_script_metadata(&content, &path).expect("parse created");
+        assert_eq!(meta.timeout_secs, 0);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

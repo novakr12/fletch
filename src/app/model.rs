@@ -3,7 +3,7 @@ use fletch_core::config::Snippet;
 use fletch_core::files::FileEntry;
 use fletch_core::frecency::FrecencyStore;
 use fletch_core::fuzzy;
-use fletch_core::scripts::{ScriptCommand, ScriptMode};
+use fletch_core::scripts::{ScriptCommand, ScriptMode, default_timeout_secs};
 use fletch_core::system::SystemCommand;
 use fletch_core::windows::WindowEntry;
 use std::path::{Path, PathBuf};
@@ -19,6 +19,16 @@ pub enum PaletteMode {
         script: ScriptCommand,
         input: String,
     },
+}
+
+impl PaletteMode {
+    pub fn has_draft(&self) -> bool {
+        matches!(self, Self::AddScript(_) | Self::ScriptArg { .. })
+    }
+
+    pub fn next_mode(&self, target: Option<Self>) -> Option<Self> {
+        target.filter(|mode| *mode != Self::Search || !self.has_draft())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,7 +74,12 @@ impl ScriptDraft {
             DraftEdit::Title(value) => self.title = value,
             DraftEdit::Description(value) => self.description = value,
             DraftEdit::Command(value) => self.command = value,
-            DraftEdit::Mode(value) => self.mode = value,
+            DraftEdit::Mode(value) => {
+                if self.timeout_secs == default_timeout_secs(self.mode) {
+                    self.timeout_secs = default_timeout_secs(value);
+                }
+                self.mode = value;
+            }
             DraftEdit::Timeout(value) => self.timeout_secs = value,
             DraftEdit::ToggleArg => self.needs_arg = !self.needs_arg,
         }
@@ -514,6 +529,21 @@ pub(super) fn delete_confirmed(
     confirmed
 }
 
+pub(super) fn is_file_name_query(
+    raw_query: &str,
+    active_filter: SearchFilter,
+    results: &[RankedItem],
+) -> bool {
+    let (filter, query) = parse_prefixed_query(raw_query, active_filter);
+    let name = query.trim().to_lowercase();
+    let has_scheme = name.starts_with("http://") || name.starts_with("https://");
+    !has_scheme
+        && (filter == SearchFilter::Files
+            || results.iter().any(|ranked| {
+                matches!(&ranked.item, SearchItem::File(file) if file.name.to_lowercase() == name)
+            }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -679,6 +709,41 @@ mod tests {
     }
 
     #[test]
+    fn script_draft_timeout_follows_the_mode_until_changed() {
+        let mut draft = ScriptDraft::default();
+        draft.apply(DraftEdit::Mode(ScriptMode::Interactive));
+        assert_eq!(draft.timeout_secs, 0);
+        draft.apply(DraftEdit::Mode(ScriptMode::Silent));
+        assert_eq!(draft.timeout_secs, 30);
+
+        draft.apply(DraftEdit::Timeout(120));
+        draft.apply(DraftEdit::Mode(ScriptMode::Interactive));
+        assert_eq!(draft.timeout_secs, 120);
+
+        let mut custom = ScriptDraft {
+            mode: ScriptMode::Interactive,
+            ..ScriptDraft::default()
+        };
+        custom.apply(DraftEdit::Title("x".into()));
+        assert_eq!(custom.timeout_secs, 30);
+    }
+
+    #[test]
+    fn opening_search_keeps_a_half_written_form() {
+        let form = PaletteMode::AddScript(ScriptDraft::default());
+        assert!(form.has_draft());
+        assert_eq!(form.next_mode(Some(PaletteMode::Search)), None);
+        assert_eq!(
+            form.next_mode(Some(PaletteMode::Clipboard)),
+            Some(PaletteMode::Clipboard)
+        );
+        assert_eq!(
+            PaletteMode::Settings.next_mode(Some(PaletteMode::Search)),
+            Some(PaletteMode::Search)
+        );
+    }
+
+    #[test]
     fn deleting_a_script_needs_a_second_press_on_the_same_script() {
         let (one, two) = (Path::new("one.sh"), Path::new("two.sh"));
         let start = Instant::now();
@@ -690,5 +755,40 @@ mod tests {
         assert!(delete_confirmed(&mut pending, two, start));
         assert!(!delete_confirmed(&mut pending, two, start));
         assert!(!delete_confirmed(&mut pending, two, later));
+    }
+
+    #[test]
+    fn a_matching_file_name_wins_over_a_direct_url() {
+        let results = vec![RankedItem {
+            item: SearchItem::File(FileEntry {
+                name: "Report.pdf".into(),
+                parent_display: "~".into(),
+                is_dir: false,
+                path: PathBuf::from("/home/user/Report.pdf"),
+            }),
+            indices: Vec::new(),
+        }];
+
+        assert!(is_file_name_query(
+            "report.pdf",
+            SearchFilter::All,
+            &results
+        ));
+        assert!(!is_file_name_query(
+            "rust-lang.org",
+            SearchFilter::All,
+            &results
+        ));
+        assert!(is_file_name_query(
+            "rust-lang.org",
+            SearchFilter::Files,
+            &[]
+        ));
+        assert!(!is_file_name_query(
+            "https://report.pdf",
+            SearchFilter::Files,
+            &results
+        ));
+        assert!(!is_file_name_query("report.pdf", SearchFilter::All, &[]));
     }
 }

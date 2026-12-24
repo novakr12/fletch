@@ -11,6 +11,91 @@ use tokio::sync::{mpsc, oneshot};
 
 const STREAM_CHANNEL_CAPACITY: usize = 256;
 const OUTPUT_GRACE: Duration = Duration::from_secs(1);
+#[cfg(unix)]
+const STOP_GRACE: Duration = Duration::from_secs(3);
+#[cfg(unix)]
+const STOP_POLL: Duration = Duration::from_millis(20);
+#[cfg(unix)]
+const PTY_POLL_MS: libc::c_int = 100;
+
+#[cfg(unix)]
+static RUNNING_GROUPS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+
+#[cfg(unix)]
+fn track_group(pgid: i32) {
+    RUNNING_GROUPS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(pgid);
+}
+
+#[cfg(unix)]
+fn forget_group(pgid: i32) {
+    RUNNING_GROUPS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|&running| running != pgid);
+}
+
+#[cfg(unix)]
+fn signal_group(pgid: i32, signal: libc::c_int) -> bool {
+    unsafe { libc::kill(-pgid, signal) == 0 }
+}
+
+#[cfg(unix)]
+async fn stop_group(pgid: i32, leader_exit: impl Future) {
+    signal_group(pgid, libc::SIGTERM);
+    let ended = tokio::time::timeout(STOP_GRACE, async {
+        leader_exit.await;
+        while signal_group(pgid, 0) {
+            tokio::time::sleep(STOP_POLL).await;
+        }
+    })
+    .await;
+    if ended.is_err() {
+        signal_group(pgid, libc::SIGKILL);
+    }
+}
+
+#[cfg(unix)]
+pub fn stop_running_scripts() {
+    let groups = RUNNING_GROUPS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    stop_groups(&groups);
+}
+
+#[cfg(unix)]
+fn stop_groups(groups: &[i32]) {
+    for &pgid in groups {
+        signal_group(pgid, libc::SIGTERM);
+    }
+    let deadline = std::time::Instant::now() + STOP_GRACE;
+    while groups.iter().any(|&pgid| signal_group(pgid, 0)) {
+        if std::time::Instant::now() >= deadline {
+            for &pgid in groups {
+                signal_group(pgid, libc::SIGKILL);
+            }
+            break;
+        }
+        std::thread::sleep(STOP_POLL);
+    }
+}
+
+async fn time_limit(timeout_secs: u64) {
+    if timeout_secs == 0 {
+        std::future::pending::<()>().await;
+    }
+    tokio::time::sleep(Duration::from_secs(timeout_secs)).await;
+}
+
+#[cfg(unix)]
+fn is_input_hidden(pty: libc::c_int) -> bool {
+    let mut term: libc::termios = unsafe { std::mem::zeroed() };
+    let read = unsafe { libc::tcgetattr(pty, &mut term) };
+    read == 0 && term.c_lflag & libc::ECHO == 0 && term.c_lflag & libc::ICANON != 0
+}
 
 pub struct StreamingScript {
     pub events: mpsc::Receiver<ScriptEvent>,
@@ -78,6 +163,10 @@ pub async fn run_script(script: &ScriptCommand, arg: Option<&str>) -> io::Result
     cmd.process_group(0);
 
     let mut child = cmd.spawn()?;
+    #[cfg(unix)]
+    let group = child.id().map(|pid| pid as i32);
+    #[cfg(unix)]
+    group.into_iter().for_each(track_group);
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
@@ -110,19 +199,22 @@ pub async fn run_script(script: &ScriptCommand, arg: Option<&str>) -> io::Result
         })
     };
 
-    match tokio::time::timeout(Duration::from_secs(script.timeout_secs), wait_future).await {
-        Ok(res) => res,
-        Err(_) => {
+    let result = tokio::select! {
+        res = wait_future => res,
+        () = time_limit(script.timeout_secs) => {
+            kill_tree(&mut child).await;
             for reader in aborts {
                 reader.abort();
             }
-            kill_tree(&mut child).await;
             Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "script execution timed out",
             ))
         }
-    }
+    };
+    #[cfg(unix)]
+    group.into_iter().for_each(forget_group);
+    result
 }
 
 /// Spawn a script and stream stdout/stderr chunks in real time.
@@ -145,8 +237,6 @@ fn spawn_pty_stream(script: &ScriptCommand, arg: Option<&str>) -> io::Result<Str
     use std::io::{Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::process::CommandExt;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     let master_raw = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
     if master_raw < 0 {
@@ -214,6 +304,8 @@ fn spawn_pty_stream(script: &ScriptCommand, arg: Option<&str>) -> io::Result<Str
     }
 
     let mut child = cmd.spawn()?;
+    let group = child.id() as i32;
+    track_group(group);
     drop(slave_fd);
 
     let reader_fd = master_fd.try_clone()?;
@@ -233,7 +325,27 @@ fn spawn_pty_stream(script: &ScriptCommand, arg: Option<&str>) -> io::Result<Str
         let _done = reader_done_tx;
         let mut buf = [0u8; 4096];
         let mut carry = Vec::with_capacity(4100);
+        let pty = reader_file.as_raw_fd();
+        let mut input_hidden = false;
         loop {
+            let hidden = is_input_hidden(pty);
+            if hidden != input_hidden {
+                input_hidden = hidden;
+                let _ = reader_tx.blocking_send(ScriptEvent::InputHidden(hidden));
+            }
+            let mut ready = libc::pollfd {
+                fd: pty,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let wait_ms = if reader_tx.is_closed() {
+                -1
+            } else {
+                PTY_POLL_MS
+            };
+            if unsafe { libc::poll(&mut ready, 1, wait_ms) } == 0 {
+                continue;
+            }
             match reader_file.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
@@ -280,15 +392,13 @@ fn spawn_pty_stream(script: &ScriptCommand, arg: Option<&str>) -> io::Result<Str
     });
 
     tokio::spawn(async move {
-        let mut sleep = Box::pin(tokio::time::sleep(Duration::from_secs(timeout_secs)));
+        let limit = time_limit(timeout_secs);
+        tokio::pin!(limit);
         let (exit_tx, mut exit_rx) = oneshot::channel();
-        let pid = child.id();
-        let reaped = Arc::new(AtomicBool::new(false));
-        let reaped_wait = Arc::clone(&reaped);
 
         std::thread::spawn(move || {
             let res = child.wait();
-            reaped_wait.store(true, Ordering::Release);
+            forget_group(group);
             let _ = exit_tx.send(res);
         });
 
@@ -309,19 +419,12 @@ fn spawn_pty_stream(script: &ScriptCommand, arg: Option<&str>) -> io::Result<Str
                         continue;
                     }
                     let _ = write_ctrl_tx.send(vec![0x03]);
-                    if !reaped.load(Ordering::Acquire) {
-                        let _ = unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
-                    }
-                    tokio::time::sleep(Duration::from_millis(120)).await;
-                    if !reaped.load(Ordering::Acquire) {
-                        let _ = unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
-                    }
+                    stop_group(group, &mut exit_rx).await;
                     break (false, Some("Stopped".to_string()));
                 }
-                _ = &mut sleep => {
-                    if !reaped.load(Ordering::Acquire) {
-                        let _ = unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
-                    }
+                () = &mut limit => {
+                    let _ = write_ctrl_tx.send(vec![0x03]);
+                    stop_group(group, &mut exit_rx).await;
                     break (false, Some(format!("Timed out after {timeout_secs}s")));
                 }
             }
@@ -387,6 +490,10 @@ fn spawn_pipe_stream(script: &ScriptCommand, arg: Option<&str>) -> io::Result<St
     cmd.process_group(0);
 
     let mut child = cmd.spawn()?;
+    #[cfg(unix)]
+    let group = child.id().map(|pid| pid as i32);
+    #[cfg(unix)]
+    group.into_iter().for_each(track_group);
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let stdin_pipe = child.stdin.take();
@@ -420,8 +527,8 @@ fn spawn_pipe_stream(script: &ScriptCommand, arg: Option<&str>) -> io::Result<St
             tokio::spawn(stream_reader_chunks(pipe, tx))
         });
 
-        let sleep = tokio::time::sleep(Duration::from_secs(timeout_secs));
-        tokio::pin!(sleep);
+        let limit = time_limit(timeout_secs);
+        tokio::pin!(limit);
 
         let mut cancel_dropped = false;
         let (success, error) = loop {
@@ -438,13 +545,15 @@ fn spawn_pipe_stream(script: &ScriptCommand, arg: Option<&str>) -> io::Result<St
                     kill_tree(&mut child).await;
                     break (false, Some("Stopped".to_string()));
                 }
-                _ = &mut sleep => {
+                () = &mut limit => {
                     kill_tree(&mut child).await;
                     break (false, Some(format!("Timed out after {timeout_secs}s")));
                 }
             }
         };
 
+        #[cfg(unix)]
+        group.into_iter().for_each(forget_group);
         if let Some(t) = stdin_task {
             t.abort();
         }
@@ -462,14 +571,13 @@ fn spawn_pipe_stream(script: &ScriptCommand, arg: Option<&str>) -> io::Result<St
 async fn kill_tree(child: &mut tokio::process::Child) {
     #[cfg(unix)]
     if let Some(pid) = child.id() {
-        let _ = unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        let _ = unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+        stop_group(pid as i32, child.wait()).await;
     }
     #[cfg(target_os = "windows")]
     if let Some(pid) = child.id() {
         let _ = Command::new("taskkill")
             .args(["/T", "/F", "/PID", &pid.to_string()])
+            .creation_flags(crate::CREATE_NO_WINDOW)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -540,7 +648,7 @@ fn script_interpreter(path: &Path) -> Option<&'static str> {
 }
 
 fn build_tokio_command(path: &Path, interp: Option<&'static str>) -> Command {
-    match interp {
+    let cmd = match interp {
         #[cfg(target_os = "windows")]
         Some("powershell") => {
             let mut c = Command::new("powershell");
@@ -554,7 +662,14 @@ fn build_tokio_command(path: &Path, interp: Option<&'static str>) -> Command {
             c
         }
         None => Command::new(path),
-    }
+    };
+    #[cfg(target_os = "windows")]
+    let cmd = {
+        let mut cmd = cmd;
+        cmd.creation_flags(crate::CREATE_NO_WINDOW);
+        cmd
+    };
+    cmd
 }
 
 #[cfg(unix)]
@@ -681,6 +796,7 @@ mod tests {
         while let Some(ev) = stream.events.recv().await {
             match ev {
                 ScriptEvent::Output(chunk) => apply_terminal_output(&mut lines, &chunk, 50),
+                ScriptEvent::InputHidden(_) => {}
                 ScriptEvent::Finished { success, error } => {
                     finished = Some((success, error));
                     break;
@@ -729,6 +845,7 @@ mod tests {
                             sent = true;
                         }
                     }
+                    ScriptEvent::InputHidden(_) => {}
                     ScriptEvent::Finished { success, error } => {
                         finished = Some((success, error));
                         break;
@@ -770,6 +887,7 @@ mod tests {
             loop {
                 match stream.events.recv().await.expect("event") {
                     ScriptEvent::Output(text) => out.push_str(&text),
+                    ScriptEvent::InputHidden(_) => {}
                     ScriptEvent::Finished { success, .. } => {
                         assert!(success);
                         break;
@@ -823,5 +941,130 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!("child {pid} survived Stop");
+    }
+
+    #[cfg(unix)]
+    fn script_from(dir: &Path, body: &str) -> ScriptCommand {
+        fs::create_dir_all(dir).expect("create dir");
+        fs::write(dir.join("test.sh"), body).expect("write script");
+        discover_scripts_in(dir).remove(0)
+    }
+
+    #[cfg(unix)]
+    async fn next_event(stream: &mut StreamingScript) -> ScriptEvent {
+        tokio::time::timeout(Duration::from_secs(10), stream.events.recv())
+            .await
+            .expect("event in time")
+            .expect("event")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn zero_timeout_never_ends_a_script() {
+        let dir = std::env::temp_dir().join(format!("fletch-scripts-zero-{}", std::process::id()));
+        let mut script = script_from(&dir, "#!/bin/sh\n# @fletch.timeout 0\nsleep 0.5\n");
+        assert!(run_script(&script, None).await.expect("run").success);
+
+        for mode in [ScriptMode::Full, ScriptMode::Interactive] {
+            script.mode = mode;
+            let mut stream = spawn_script_stream(&script, None).expect("spawn stream");
+            loop {
+                if let ScriptEvent::Finished { success, error } = next_event(&mut stream).await {
+                    assert_eq!((success, error), (true, None));
+                    break;
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_timed_out_script_gets_time_to_clean_up() {
+        let dir = std::env::temp_dir().join(format!("fletch-scripts-term-{}", std::process::id()));
+        let mut script = script_from(
+            &dir,
+            "#!/bin/sh\n# @fletch.timeout 1\ntrap 'trap \"\" INT TERM; sleep 0.5; echo cleaned; exit' INT TERM\nsleep 30 &\nwait\n",
+        );
+        for mode in [ScriptMode::Full, ScriptMode::Interactive] {
+            script.mode = mode;
+            let mut stream = spawn_script_stream(&script, None).expect("spawn stream");
+            let mut out = String::new();
+            let error = loop {
+                match next_event(&mut stream).await {
+                    ScriptEvent::Output(text) => out.push_str(&text),
+                    ScriptEvent::InputHidden(_) => {}
+                    ScriptEvent::Finished { error, .. } => break error,
+                }
+            };
+            assert!(out.contains("cleaned"), "{mode:?}: {out}");
+            assert_eq!(error.as_deref(), Some("Timed out after 1s"));
+        }
+
+        script = script_from(
+            &dir,
+            "#!/bin/sh\n# @fletch.timeout 1\ntrap 'trap \"\" TERM; sleep 0.2; echo cleaning; touch \"$0.cleaned\"; exit' TERM\nsleep 30 &\nwait\n",
+        );
+        let err = run_script(&script, None).await.expect_err("timeout");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(dir.join("test.sh.cleaned").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quitting_ends_running_scripts_and_their_children() {
+        let dir = std::env::temp_dir().join(format!("fletch-scripts-quit-{}", std::process::id()));
+        let mut script = script_from(
+            &dir,
+            "#!/bin/sh\n# @fletch.timeout 60\nsh -c 'trap \"\" TERM HUP; sleep 30; sleep 30' &\nsleep 0.2\necho $$\nwait\n",
+        );
+        for mode in [ScriptMode::Full, ScriptMode::Interactive] {
+            script.mode = mode;
+            let mut stream = spawn_script_stream(&script, None).expect("spawn stream");
+            let ScriptEvent::Output(pid) = next_event(&mut stream).await else {
+                panic!("no output");
+            };
+            let group: i32 = pid.trim().parse().expect("pid");
+            assert!(RUNNING_GROUPS.lock().expect("lock").contains(&group));
+            tokio::task::spawn_blocking(move || stop_groups(&[group]))
+                .await
+                .expect("stop");
+            while !matches!(next_event(&mut stream).await, ScriptEvent::Finished { .. }) {}
+            assert!(!RUNNING_GROUPS.lock().expect("lock").contains(&group));
+            for _ in 0..100 {
+                if !signal_group(group, 0) {
+                    break;
+                }
+                tokio::time::sleep(STOP_POLL).await;
+            }
+            assert!(!signal_group(group, 0), "{mode:?} left a child running");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reports_when_a_program_hides_input() {
+        let dir = std::env::temp_dir().join(format!("fletch-scripts-echo-{}", std::process::id()));
+        let script = script_from(
+            &dir,
+            "#!/bin/sh\n# @fletch.mode interactive\nprintf 'Lozinka: '\nstty -echo\nread -r x\nstty echo\nread -r y\nstty -echo -icanon\nsleep 0.5\n",
+        );
+        let mut stream = spawn_script_stream(&script, None).expect("spawn stream");
+        let stdin = stream.stdin.take().expect("stdin");
+        let mut changes = Vec::new();
+        loop {
+            match next_event(&mut stream).await {
+                ScriptEvent::Output(_) => {}
+                ScriptEvent::InputHidden(hidden) => {
+                    changes.push(hidden);
+                    stdin.send(b"secret\n".to_vec()).expect("send");
+                }
+                ScriptEvent::Finished { .. } => break,
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(changes, [true, false]);
     }
 }

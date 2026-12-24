@@ -2,6 +2,8 @@ mod runner;
 mod store;
 mod terminal;
 
+#[cfg(unix)]
+pub use runner::stop_running_scripts;
 pub use runner::{StreamingScript, run_script, spawn_script_stream};
 pub use store::{
     create_script, create_script_in, delete_script, delete_script_in, discover_scripts,
@@ -28,6 +30,13 @@ pub enum ScriptMode {
     Interactive,
 }
 
+pub fn default_timeout_secs(mode: ScriptMode) -> u64 {
+    match mode {
+        ScriptMode::Interactive => 0,
+        _ => DEFAULT_TIMEOUT_SECS,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScriptCommand {
     pub id: String,
@@ -49,6 +58,7 @@ pub struct ScriptOutput {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScriptEvent {
     Output(String),
+    InputHidden(bool),
     Finished {
         success: bool,
         error: Option<String>,
@@ -57,13 +67,39 @@ pub enum ScriptEvent {
 
 /// Expand snippet placeholders: `{date}`, `{time}`, `{iso}`, `{clipboard}`.
 pub fn expand_snippet(template: &str, clipboard_text: &str) -> String {
-    expand_snippet_at(template, clipboard_text, now_unix_secs())
+    let now_secs = now_unix_secs();
+    expand_snippet_at(template, clipboard_text, now_secs, &local_time(now_secs))
 }
 
-pub fn expand_snippet_at(template: &str, clipboard_text: &str, now_secs: u64) -> String {
+#[cfg(unix)]
+fn local_time(now_secs: u64) -> String {
+    let secs = now_secs as libc::time_t;
+    let mut local: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::tzset();
+        libc::localtime_r(&secs, &mut local);
+    }
+    format_unix_utc(now_secs.saturating_add_signed(local.tm_gmtoff))
+}
+
+#[cfg(target_os = "windows")]
+fn local_time(_now_secs: u64) -> String {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+    )
+}
+
+pub fn expand_snippet_at(
+    template: &str,
+    clipboard_text: &str,
+    now_secs: u64,
+    local: &str,
+) -> String {
     let iso = format_unix_utc(now_secs);
-    let date = &iso[..10];
-    let time = &iso[11..19];
+    let date = &local[..10];
+    let time = &local[11..19];
     template
         .replace("{iso}", &iso)
         .replace("{date}", date)
@@ -81,10 +117,24 @@ mod tests {
             "Date={date} Time={time} ISO={iso} Clip={clipboard}",
             "hello",
             1_700_000_000,
+            "2023-11-15T00:13:20",
         );
         assert_eq!(
             out,
-            "Date=2023-11-14 Time=22:13:20 ISO=2023-11-14T22:13:20Z Clip=hello"
+            "Date=2023-11-15 Time=00:13:20 ISO=2023-11-14T22:13:20Z Clip=hello"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_time_matches_the_system_clock_settings() {
+        for secs in [1_700_000_000, 1_720_000_000] {
+            let out = std::process::Command::new("date")
+                .args(["-d", &format!("@{secs}"), "+%FT%T"])
+                .output()
+                .expect("run date");
+            let expected = String::from_utf8(out.stdout).expect("utf8");
+            assert_eq!(&local_time(secs)[..19], expected.trim());
+        }
     }
 }

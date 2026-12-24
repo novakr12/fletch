@@ -1,5 +1,6 @@
 use crate::write_file_atomic;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -141,25 +142,64 @@ impl Config {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        let Ok(raw) = fs::read_to_string(path) else {
-            return Self::default();
-        };
-        match serde_json::from_str(&raw) {
-            Ok(cfg) => cfg,
-            Err(_) => {
-                crate::backup_corrupt_file(path);
-                Self::default()
-            }
-        }
-    }
-
-    pub fn save(&self) -> io::Result<()> {
-        self.save_to(&config_path())
+        read_config(path).ok().flatten().unwrap_or_default()
     }
 
     pub fn save_to(&self, path: &Path) -> io::Result<()> {
         let json = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
         write_file_atomic(path, &json)
+    }
+}
+
+fn read_config(path: &Path) -> io::Result<Option<Config>> {
+    match fs::read_to_string(path) {
+        Ok(raw) => Ok(Some(serde_json::from_str(&raw)?)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn keep_changes(synced: &Value, current: &Value, disk: &mut Value) {
+    if let (Value::Object(synced), Value::Object(current), Value::Object(disk)) =
+        (synced, current, &mut *disk)
+    {
+        for (key, value) in current {
+            if let (Some(synced), Some(disk)) = (synced.get(key), disk.get_mut(key)) {
+                keep_changes(synced, value, disk);
+            }
+        }
+    } else if current != synced {
+        *disk = current.clone();
+    }
+}
+
+pub struct ConfigFile {
+    path: PathBuf,
+    synced: Config,
+}
+
+impl ConfigFile {
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            synced: Config::default(),
+        }
+    }
+
+    pub fn sync(&mut self, current: &Config) -> io::Result<Config> {
+        let disk = read_config(&self.path)?.unwrap_or_else(|| self.synced.clone());
+        let mut merged = serde_json::to_value(&disk)?;
+        keep_changes(
+            &serde_json::to_value(&self.synced)?,
+            &serde_json::to_value(current)?,
+            &mut merged,
+        );
+        let merged: Config = serde_json::from_value(merged)?;
+        if merged != disk {
+            merged.save_to(&self.path)?;
+        }
+        self.synced = merged.clone();
+        Ok(merged)
     }
 }
 
@@ -241,5 +281,79 @@ mod tests {
         assert_eq!(cfg.clipboard_hotkey, "Alt+Shift+V");
         assert_eq!(cfg.keybinds, Keybinds::default());
         assert!(cfg.close_on_blur);
+    }
+
+    fn write(path: &Path, change: impl FnOnce(&mut Config)) -> Config {
+        let mut cfg = Config::load_from(path);
+        change(&mut cfg);
+        cfg.save_to(path).expect("write config");
+        cfg
+    }
+
+    #[test]
+    fn a_setting_change_keeps_hand_edits() {
+        let path = temp_config_path("handedit");
+        write(&path, |c| c.max_results = 5);
+        let mut file = ConfigFile::new(path.clone());
+        let mut current = file.sync(&Config::default()).expect("first load");
+        assert_eq!(current.max_results, 5);
+
+        let edited = write(&path, |c| {
+            c.max_results = 9;
+            c.theme = ThemeMode::System;
+            c.keybinds.edit_script = "F2".to_string();
+            c.snippets.push(Snippet {
+                trigger: ";sig".to_string(),
+                name: "Signature".to_string(),
+                content: "Best regards".to_string(),
+            });
+        });
+        current.theme = ThemeMode::Light;
+        current.keybinds.next_filter = "Ctrl+Tab".to_string();
+        let merged = file.sync(&current).expect("save");
+
+        let mut expected = edited;
+        expected.theme = ThemeMode::Light;
+        expected.keybinds.next_filter = "Ctrl+Tab".to_string();
+        assert_eq!(merged, expected);
+        assert_eq!(Config::load_from(&path), expected);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn an_unreadable_file_is_never_overwritten_and_the_change_is_saved_later() {
+        let path = temp_config_path("broken");
+        for broken in [&b"{\"max_results\": 7,}"[..], b"", b"\xff\xfe"] {
+            fs::write(&path, broken).expect("write broken file");
+            let mut file = ConfigFile::new(path.clone());
+            let mut current = Config::default();
+            assert!(file.sync(&current).is_err());
+            current.close_on_blur = false;
+            assert!(file.sync(&current).is_err());
+            assert_eq!(fs::read(&path).expect("read back"), broken);
+
+            fs::write(&path, r#"{"max_results": 7}"#).expect("fix file");
+            let merged = file.sync(&current).expect("save after the fix");
+            assert_eq!(merged.max_results, 7);
+            assert!(!merged.close_on_blur);
+            assert_eq!(Config::load_from(&path), merged);
+        }
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_missing_file_is_only_written_after_a_change() {
+        let path = temp_config_path("missing");
+        let mut file = ConfigFile::new(path.clone());
+        let mut current = file.sync(&Config::default()).expect("no file yet");
+        assert!(!path.exists());
+
+        current.max_results = 3;
+        file.sync(&current).expect("first save");
+        fs::remove_file(&path).expect("remove");
+        current.start_in_tray = true;
+        file.sync(&current).expect("save again");
+        assert_eq!(Config::load_from(&path), current);
+        let _ = fs::remove_file(&path);
     }
 }

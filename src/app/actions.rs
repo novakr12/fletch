@@ -3,6 +3,7 @@ use super::{
     App, ExternalEvent, MAX_CACHED_CLIP_THUMBS, MAX_SCRIPT_LOG_LINES, Message, ScriptRunState,
 };
 use crate::icons;
+use crate::keybinds::ParsedKeybinds;
 use fletch_core::apps;
 use fletch_core::bangs;
 use fletch_core::clipboard::{self, ClipboardKind};
@@ -30,11 +31,6 @@ fn save_lock(slot: &'static OnceLock<Arc<AsyncMutex<()>>>) -> Arc<AsyncMutex<()>
 }
 
 fn frecency_save_lock() -> Arc<AsyncMutex<()>> {
-    static LOCK: OnceLock<Arc<AsyncMutex<()>>> = OnceLock::new();
-    save_lock(&LOCK)
-}
-
-fn config_save_lock() -> Arc<AsyncMutex<()>> {
     static LOCK: OnceLock<Arc<AsyncMutex<()>>> = OnceLock::new();
     save_lock(&LOCK)
 }
@@ -70,6 +66,21 @@ where
         },
         Message::ActionCompleted,
     )
+}
+
+pub(super) fn named_action<F, E>(failed: String, f: F, success_msg: Option<String>) -> Task<Message>
+where
+    F: FnOnce() -> Result<(), E> + Send + 'static,
+    E: Display + Send + 'static,
+{
+    blocking_action(
+        move || f().map_err(|err| format!("{failed}: {err}")),
+        success_msg,
+    )
+}
+
+pub(super) fn config_error_text(err: &std::io::Error) -> String {
+    format!("config.json problem, settings are not saved: {err}")
 }
 
 impl App {
@@ -257,13 +268,42 @@ impl App {
         });
     }
 
-    pub(super) fn save_config(&self) {
-        let snap = self.config.clone();
-        let lock = config_save_lock();
-        tokio::spawn(async move {
-            let _guard = lock.lock().await;
-            let _ = tokio::task::spawn_blocking(move || snap.save()).await;
-        });
+    pub(super) fn sync_config(&mut self) -> Result<(), String> {
+        let config = match self.config_file.sync(&self.config) {
+            Ok(config) => config,
+            Err(err) => {
+                let text = config_error_text(&err);
+                self.config_error = Some(text.clone());
+                return Err(text);
+            }
+        };
+        self.config_error = None;
+        if config == self.config {
+            return Ok(());
+        }
+        let hotkeys_changed = config.hotkey != self.config.hotkey
+            || config.clipboard_hotkey != self.config.clipboard_hotkey;
+        self.config = config;
+        self.parsed_keybinds = ParsedKeybinds::from_config(&self.config);
+        self.refresh_theme();
+        if hotkeys_changed {
+            crate::hotkey::reload(
+                &self.config.hotkey,
+                &self.config.clipboard_hotkey,
+                self.ipc_tx.clone(),
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn save_config(&mut self) -> bool {
+        match self.sync_config() {
+            Ok(()) => true,
+            Err(text) => {
+                self.set_toast(text, true);
+                false
+            }
+        }
     }
 
     pub(super) fn save_clipboard(&self) {
@@ -299,7 +339,8 @@ impl App {
             let url = bang.url.clone();
             let name = bang.name.clone();
             let hide = self.hide_window();
-            let open = blocking_action(
+            let open = named_action(
+                format!("Couldn't open {name}"),
                 move || bangs::open_url(&url),
                 Some(format!("Opened {name}")),
             );
@@ -308,7 +349,8 @@ impl App {
         if let Some(url) = &self.direct_url {
             let url = url.clone();
             let hide = self.hide_window();
-            let open = blocking_action(move || bangs::open_url(&url), None);
+            let failed = format!("Couldn't open {url}");
+            let open = named_action(failed, move || bangs::open_url(&url), None);
             return Task::batch([open, hide]);
         }
         Task::none()
@@ -325,12 +367,14 @@ impl App {
         match ranked.item {
             SearchItem::App(app) => {
                 let hide = self.hide_window();
-                let launch = blocking_action(move || apps::launch_app(&app), None);
+                let failed = format!("Couldn't open {}", app.name);
+                let launch = named_action(failed, move || apps::launch_app(&app), None);
                 Task::batch([launch, hide])
             }
             SearchItem::Window(win) => {
                 let hide = self.hide_window();
-                let focus = blocking_action(move || windows::focus_window(&win), None);
+                let failed = format!("Couldn't switch to {}", win.title);
+                let focus = named_action(failed, move || windows::focus_window(&win), None);
                 Task::batch([focus, hide])
             }
             SearchItem::System(cmd) => {
@@ -362,7 +406,8 @@ impl App {
                     let refresh = Task::perform(system::query_active_media(), Message::MediaLoaded);
                     return media_task.chain(refresh);
                 }
-                let run = blocking_action(move || system::execute_system_action(action), None);
+                let failed = format!("{label} failed");
+                let run = named_action(failed, move || system::execute_system_action(action), None);
                 Task::batch([run, self.hide_window()])
             }
             SearchItem::Script(script) => {
@@ -392,7 +437,8 @@ impl App {
             SearchItem::File(file) => {
                 let path = file.path;
                 let hide = self.hide_window();
-                let open = blocking_action(move || files::open_path(&path), None);
+                let failed = format!("Couldn't open {}", file.name);
+                let open = named_action(failed, move || files::open_path(&path), None);
                 Task::batch([open, hide])
             }
             SearchItem::OpenMode { target, .. } => self.switch_mode(target),
@@ -494,6 +540,7 @@ impl App {
                                         }
                                     }
                                     Some(other) => {
+                                        let is_last = matches!(other, ScriptEvent::Finished { .. });
                                         if !pending.is_empty() {
                                             let batch = std::mem::take(&mut pending);
                                             if tx
@@ -506,8 +553,11 @@ impl App {
                                                 break;
                                             }
                                         }
+                                        timer_active = false;
                                         let _ = tx.send(ExternalEvent::Script(run_id, other));
-                                        break;
+                                        if is_last {
+                                            break;
+                                        }
                                     }
                                     None => {
                                         if !pending.is_empty() {
@@ -548,6 +598,7 @@ impl App {
                     interactive,
                     input: String::new(),
                     mask_input: false,
+                    input_hidden: false,
                     stdin: stream.stdin,
                     success: None,
                     error: None,
@@ -582,13 +633,23 @@ impl App {
     }
 
     pub(super) fn quit_app(&mut self) -> Task<Message> {
-        if let Some(run) = self.script_run.take()
-            && let Some(cancel) = run.cancel
-        {
-            let _ = cancel.send(());
-        }
         crate::tray::shutdown();
         crate::hotkey::shutdown();
-        iced::exit()
+        #[cfg(unix)]
+        {
+            let stop = Task::future(async {
+                let _ = tokio::task::spawn_blocking(scripts::stop_running_scripts).await;
+            });
+            Task::batch([self.hide_window(), stop.then(|()| iced::exit())])
+        }
+        #[cfg(not(unix))]
+        {
+            if let Some(run) = self.script_run.take()
+                && let Some(cancel) = run.cancel
+            {
+                let _ = cancel.send(());
+            }
+            iced::exit()
+        }
     }
 }

@@ -22,6 +22,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 static ATOMIC_SEQ: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(target_os = "windows")]
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 /// Current wall-clock timestamp in whole Unix seconds.
 pub(crate) fn now_unix_secs() -> u64 {
     SystemTime::now()

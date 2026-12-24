@@ -5,9 +5,6 @@ pub const DOWNLOADS: &str = "https://github.com/novakr12/fletch/releases/latest"
 
 const LATEST: &str = "https://api.github.com/repos/novakr12/fletch/releases/latest";
 
-#[cfg(target_os = "windows")]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum UpdateCheck {
     #[default]
@@ -75,7 +72,7 @@ async fn fetch_latest() -> io::Result<Vec<u8>> {
     .stderr(Stdio::null())
     .kill_on_drop(true);
     #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.creation_flags(crate::CREATE_NO_WINDOW);
     let output = cmd.output().await?;
     if !output.status.success() {
         return Err(io::Error::other("curl failed"));

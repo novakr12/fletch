@@ -1,6 +1,6 @@
 [package]
 name = "fletch-core"
-version = "0.1.10"
+version = "0.1.11"
 edition = "2024"
 description = "Core library for Fletch command palette, launcher, and clipboard hub"
 license = "AGPL-3.0-or-later"
@@ -34,6 +34,7 @@ windows = { version = "0.62", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Power",
     "Win32_System_Shutdown",
+    "Win32_System_SystemInformation",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",

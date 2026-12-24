@@ -171,6 +171,15 @@ pub(super) fn view_settings_body(app: &App, palette: Palette) -> Element<'_, Mes
     .spacing(8)
     .align_y(Alignment::Center);
 
+    let mut behavior_col = column![behavior_row].spacing(6);
+    if !app.clipboard_live {
+        behavior_col = behavior_col.push(
+            text("Clipboard history is updated when you open Fletch. Live history needs a desktop that supports data-control.")
+                .size(12)
+                .color(palette.muted),
+        );
+    }
+
     let index_row = row![
         text("Index").size(13).color(palette.text).width(140),
         button(text("Reload Apps, Files & Scripts").size(12))
@@ -288,7 +297,7 @@ pub(super) fn view_settings_body(app: &App, palette: Palette) -> Element<'_, Mes
         column![
             theme_row,
             accent_section,
-            behavior_row,
+            behavior_col,
             index_row,
             keybinds_box,
             info_box,

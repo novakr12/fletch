@@ -441,7 +441,7 @@ fn view_result_row<'a>(
         let del_btn = button(text("Del").size(11))
             .padding([4, 8])
             .style(theme::danger_button(palette))
-            .on_press(Message::DeleteScript(
+            .on_press(Message::AskDeleteScript(
                 script.path.clone(),
                 script.title.clone(),
             ));

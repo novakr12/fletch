@@ -9,12 +9,18 @@ use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "windows"))]
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
+#[cfg(target_os = "linux")]
+use std::time::Duration;
 
 pub const MAX_IMAGE_PNG_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_IMAGE_DIM: u32 = 8192;
 pub const MAX_IMAGE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_PREVIEW_CHARS: usize = 120;
+#[cfg(target_os = "linux")]
+const MAX_TYPE_LIST_BYTES: usize = 64 * 1024;
+#[cfg(target_os = "linux")]
+const WL_PASTE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -455,36 +461,58 @@ pub fn spawn_wayland_watcher() -> Option<tokio::process::Child> {
     if !is_wayland() {
         return None;
     }
-    tokio::process::Command::new("wl-paste")
-        .args(["--watch", "printf", "1\n"])
+    let mut cmd = tokio::process::Command::new("wl-paste");
+    cmd.args(["--watch", "printf", "1\n"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .ok()
+        .kill_on_drop(true);
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    cmd.spawn().ok()
 }
 
 #[cfg(target_os = "linux")]
 fn run_wl_paste_capped(args: &[&str], limit: usize) -> Option<Vec<u8>> {
-    let mut child = Command::new("wl-paste")
-        .args(args)
+    let mut cmd = Command::new("wl-paste");
+    cmd.args(args);
+    run_capped(cmd, limit, WL_PASTE_TIMEOUT)
+}
+
+#[cfg(target_os = "linux")]
+fn run_capped(mut cmd: Command, limit: usize, timeout: Duration) -> Option<Vec<u8>> {
+    use std::os::unix::process::CommandExt;
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+
+    let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .process_group(0)
         .spawn()
         .ok()?;
+    let group = child.id() as i32;
+    let (done_tx, done_rx) = channel::<()>();
+    std::thread::spawn(move || {
+        if done_rx.recv_timeout(timeout) == Err(RecvTimeoutError::Timeout) {
+            unsafe { libc::kill(-group, libc::SIGKILL) };
+        }
+    });
+
     let mut buf = Vec::new();
-    let read_res = if let Some(stdout) = child.stdout.take() {
-        stdout.take((limit as u64) + 1).read_to_end(&mut buf)
-    } else {
-        let _ = child.wait();
-        return None;
-    };
-    let status = child.wait().ok()?;
-    if !status.success() || read_res.is_err() || buf.is_empty() || buf.len() > limit {
-        return None;
-    }
-    Some(buf)
+    let read_res = child
+        .stdout
+        .take()
+        .map(|stdout| stdout.take((limit as u64) + 1).read_to_end(&mut buf));
+    let status = child.wait();
+    drop(done_tx);
+    let ok = matches!(read_res, Some(Ok(_))) && status.is_ok_and(|s| s.success());
+    (ok && !buf.is_empty() && buf.len() <= limit).then_some(buf)
 }
 
 #[cfg(target_os = "linux")]
@@ -496,8 +524,20 @@ fn has_concealed_type(types: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+fn offers_only_image(types: &str) -> bool {
+    let mut has_png = false;
+    for t in types.lines().map(str::trim) {
+        if t.starts_with("text/plain") || matches!(t, "UTF8_STRING" | "STRING" | "TEXT") {
+            return false;
+        }
+        has_png |= t == "image/png";
+    }
+    has_png
+}
+
+#[cfg(target_os = "linux")]
 fn x11_clipboard_types() -> Option<String> {
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
     use x11rb::connection::Connection;
     use x11rb::protocol::Event;
     use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, CreateWindowAux, WindowClass};
@@ -560,12 +600,7 @@ fn x11_clipboard_types() -> Option<String> {
 fn is_clipboard_concealed() -> bool {
     #[cfg(target_os = "linux")]
     {
-        if is_wayland() {
-            run_wl_paste_capped(&["--list-types"], 64 * 1024)
-                .is_some_and(|out| has_concealed_type(&String::from_utf8_lossy(&out)))
-        } else {
-            x11_clipboard_types().is_none_or(|types| has_concealed_type(&types))
-        }
+        !is_wayland() && x11_clipboard_types().is_none_or(|types| has_concealed_type(&types))
     }
     #[cfg(target_os = "windows")]
     {
@@ -606,7 +641,23 @@ pub fn poll_os_clipboard(
     capture_images: bool,
     images_dir: &Path,
 ) -> PolledClipboard {
-    if let Some(text) = read_os_text() {
+    #[cfg(target_os = "linux")]
+    let skip_text = if is_wayland() {
+        let Some(types) = run_wl_paste_capped(&["--list-types"], MAX_TYPE_LIST_BYTES) else {
+            return PolledClipboard::Unchanged;
+        };
+        let types = String::from_utf8_lossy(&types);
+        if has_concealed_type(&types) {
+            return PolledClipboard::Unchanged;
+        }
+        offers_only_image(&types)
+    } else {
+        false
+    };
+    #[cfg(not(target_os = "linux"))]
+    let skip_text = false;
+
+    if !skip_text && let Some(text) = read_os_text() {
         if text.trim().is_empty() || text.len() > MAX_CLIPBOARD_TEXT_BYTES {
             return PolledClipboard::Unchanged;
         }
@@ -913,5 +964,37 @@ mod tests {
             "text/plain\nx-kde-passwordManagerHint\n"
         ));
         assert!(!has_concealed_type("text/plain;charset=utf-8\nimage/png\n"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_browser_picture_is_taken_as_an_image() {
+        assert!(offers_only_image("text/html\nimage/png\nimage/bmp\n"));
+        assert!(offers_only_image("image/png\n"));
+        for text in ["text/plain;charset=utf-8", "UTF8_STRING", "STRING", "TEXT"] {
+            assert!(!offers_only_image(&format!(
+                "image/png\ntext/html\n{text}\n"
+            )));
+        }
+        assert!(!offers_only_image("text/html\n"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_hanging_clipboard_program_is_stopped_with_its_children() {
+        let shell = |script: &str| {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script]);
+            cmd
+        };
+        let limit = Duration::from_millis(300);
+        let started = std::time::Instant::now();
+        assert_eq!(run_capped(shell("sleep 30 & sleep 30"), 100, limit), None);
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        let output = |script: &str| run_capped(shell(script), 4, Duration::from_secs(10));
+        assert_eq!(output("printf abcd"), Some(b"abcd".to_vec()));
+        assert_eq!(output("printf abcde"), None);
+        assert_eq!(output("printf abcd; exit 1"), None);
     }
 }

@@ -293,6 +293,31 @@ pub async fn control_media(action: SystemActionKind) -> io::Result<()> {
     execute_system_action(action)
 }
 
+#[cfg(target_os = "linux")]
+fn terminate_session(id: &str) -> io::Result<()> {
+    let out = Command::new("loginctl")
+        .args(["terminate-session", id])
+        .output()?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let reason = String::from_utf8_lossy(&out.stderr);
+        Err(io::Error::other(reason.trim().to_string()))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn end_desktop_session(
+    own_session: &str,
+    mut terminate: impl FnMut(&str) -> io::Result<()>,
+) -> io::Result<()> {
+    let result = terminate("auto");
+    if result.is_err() && !own_session.is_empty() {
+        return terminate(own_session);
+    }
+    result
+}
+
 pub fn execute_system_action(action: SystemActionKind) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
@@ -314,43 +339,8 @@ pub fn execute_system_action(action: SystemActionKind) -> io::Result<()> {
                 Ok(())
             }
             SystemActionKind::Logout => {
-                if let Ok(session) = std::env::var("XDG_SESSION_ID")
-                    && !session.trim().is_empty()
-                {
-                    spawn_quiet("loginctl", &["terminate-session", session.trim()])?;
-                    return Ok(());
-                }
-                if let Ok(user) = std::env::var("USER")
-                    && !user.trim().is_empty()
-                {
-                    if let Ok(out) = Command::new("loginctl")
-                        .args(["list-sessions", "--no-legend"])
-                        .output()
-                        && out.status.success()
-                    {
-                        let stdout = String::from_utf8_lossy(&out.stdout);
-                        for line in stdout.lines() {
-                            let mut parts = line.split_whitespace();
-                            let Some(sid) = parts.next() else {
-                                continue;
-                            };
-                            let _uid = parts.next();
-                            let Some(sess_user) = parts.next() else {
-                                continue;
-                            };
-                            if sess_user == user.trim() {
-                                spawn_quiet("loginctl", &["terminate-session", sid])?;
-                                return Ok(());
-                            }
-                        }
-                    }
-                    spawn_quiet("loginctl", &["terminate-user", user.trim()])?;
-                    return Ok(());
-                }
-                Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "cannot determine active session or USER for logout",
-                ))
+                let own_session = std::env::var("XDG_SESSION_ID").unwrap_or_default();
+                end_desktop_session(own_session.trim(), terminate_session)
             }
             SystemActionKind::MediaPlayPause
             | SystemActionKind::MediaNext
@@ -468,5 +458,25 @@ mod tests {
         assert_eq!(cmds_playing[0].name, "Pause Media");
         assert!(cmds_playing[0].subtitle.contains("Midnight City"));
         assert!(cmds_playing[0].subtitle.contains("M83"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn logout_uses_the_own_session_only_when_auto_fails() {
+        let run = |own: &str, known: &str| {
+            let mut asked = Vec::new();
+            let result = end_desktop_session(own, |id| {
+                asked.push(id.to_string());
+                if id == known {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("no session"))
+                }
+            });
+            (result.is_ok(), asked.join(" "))
+        };
+        assert_eq!(run("3", "auto"), (true, "auto".to_string()));
+        assert_eq!(run("3", "3"), (true, "auto 3".to_string()));
+        assert_eq!(run("", "3"), (false, "auto".to_string()));
     }
 }

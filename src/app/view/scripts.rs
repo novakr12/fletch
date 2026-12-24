@@ -134,11 +134,15 @@ pub(super) fn view_add_script_body<'a>(
             .padding([5, 11])
             .style(theme::pill_button(palette, draft.timeout_secs == 600))
             .on_press(Message::DraftEdited(DraftEdit::Timeout(600))),
+        button(text("No limit").size(12))
+            .padding([5, 11])
+            .style(theme::pill_button(palette, draft.timeout_secs == 0))
+            .on_press(Message::DraftEdited(DraftEdit::Timeout(0))),
     ]
     .spacing(6)
     .align_y(Alignment::Center);
 
-    if ![30, 120, 300, 600].contains(&draft.timeout_secs) {
+    if ![0, 30, 120, 300, 600].contains(&draft.timeout_secs) {
         timeout_row = timeout_row.push(
             container(
                 text(format!("{}s", draft.timeout_secs))

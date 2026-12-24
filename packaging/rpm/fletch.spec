@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           fletch
-Version:        0.1.10
+Version:        0.1.11
 Release:        1%{?dist}
 Summary:        Fast command palette, app launcher, clipboard hub, and script runner
 
@@ -76,6 +76,15 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Fletch.svg
 
 %changelog
+* Thu Dec 24 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.11-1
+- Quitting or restarting Fletch no longer closes the apps you opened from it
+- Interactive scripts have no time limit unless you set one, and Del asks for a second click
+- Changes you make in config.json are kept, and mistakes in it are shown
+- Pictures copied in a browser are saved as pictures
+- The calculator handles decimal commas, percent chains and big numbers
+- Typing the full name of a file opens the file, not a website
+- On GNOME, reading the clipboard no longer takes the keyboard focus
+
 * Thu Dec 24 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.10-1
 - Arrow keys and Tab work in the launcher while a script runs
 - Starting a second script no longer stops the running one

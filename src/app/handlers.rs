@@ -66,6 +66,10 @@ impl App {
                         run.has_unseen_output = true;
                     }
                 }
+                ScriptEvent::InputHidden(hidden) => {
+                    run.input_hidden = hidden;
+                    run.mask_input = hidden;
+                }
                 ScriptEvent::Finished { success, error } => {
                     was_interactive_finish = run.interactive;
                     let had_error = error.is_some();
@@ -92,6 +96,9 @@ impl App {
             return Task::none();
         }
         self.opened_at = Some(Instant::now());
+        if let Some(toast) = self.toast.as_mut() {
+            toast.start_timer();
+        }
         let mut tasks = vec![window::gain_focus(id), self.focus_main_input()];
         if let Some(run) = self.script_run.as_mut()
             && run.follow_output
@@ -107,6 +114,7 @@ impl App {
 
     pub(super) fn on_window_unfocused(&mut self, id: window::Id) -> Task<Message> {
         if self.config.close_on_blur
+            && !self.mode.has_draft()
             && self.window_id == Some(id)
             && self
                 .opened_at
@@ -418,13 +426,15 @@ impl App {
         self.config.keybinds = Keybinds::default();
         self.recording_keybind = None;
         self.parsed_keybinds = ParsedKeybinds::from_config(&self.config);
-        self.save_config();
+        let saved = self.save_config();
         crate::hotkey::reload(
             &self.config.hotkey,
             &self.config.clipboard_hotkey,
             self.ipc_tx.clone(),
         );
-        self.set_toast("Reset keybinds to defaults", false);
+        if saved {
+            self.set_toast("Reset keybinds to defaults", false);
+        }
         Task::none()
     }
 
@@ -516,7 +526,7 @@ impl App {
             let mut payload = std::mem::take(&mut run.input).into_bytes();
             payload.push(b'\n');
             let _ = tx.send(payload);
-            run.mask_input = false;
+            run.mask_input = run.input_hidden;
             run.follow_output = true;
             run.has_unseen_output = false;
             run.log_snap_pending = true;
@@ -535,13 +545,18 @@ impl App {
     ) -> Task<Message> {
         match result {
             Ok(output) if output.success => {
-                self.set_toast(format!("{title} finished"), false);
+                let waits_for_window = self.window_id.is_none();
+                self.toast = Some(Toast::new(
+                    format!("{title} finished"),
+                    false,
+                    waits_for_window,
+                ));
             }
             Ok(output) => {
                 self.set_toast(format!("{title} failed: {}", output.stderr.trim()), true);
             }
             Err(err) => {
-                self.set_toast(format!("Script error: {err}"), true);
+                self.set_toast(format!("{title} failed: {err}"), true);
             }
         }
         Task::none()
