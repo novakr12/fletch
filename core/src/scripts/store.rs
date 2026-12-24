@@ -82,6 +82,7 @@ pub fn parse_script_metadata(content: &str, path: &Path) -> Option<ScriptCommand
                     "silent" => ScriptMode::Silent,
                     "full" => ScriptMode::Full,
                     "interactive" | "terminal" => ScriptMode::Interactive,
+                    "terminal-window" => ScriptMode::TerminalWindow,
                     _ => ScriptMode::Compact,
                 };
             }
@@ -234,7 +235,7 @@ fn shell_single_quote(raw: &str) -> String {
 }
 
 #[cfg(target_os = "windows")]
-fn ps_single_quote(raw: &str) -> String {
+pub(super) fn ps_single_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "''"))
 }
 
@@ -254,6 +255,7 @@ fn build_script_header(
         ScriptMode::Compact => "compact",
         ScriptMode::Full => "full",
         ScriptMode::Interactive => "interactive",
+        ScriptMode::TerminalWindow => "terminal-window",
     };
     let timeout = timeout_secs.min(3_600);
     let mut lines = Vec::new();

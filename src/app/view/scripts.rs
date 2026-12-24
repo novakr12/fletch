@@ -68,6 +68,9 @@ pub(super) fn view_add_script_body<'a>(
             "Runs inside Fletch with a live PTY so you can type y/n replies or sudo passwords."
         }
         ScriptMode::Silent => "Runs quietly in the background and shows a toast when finished.",
+        ScriptMode::TerminalWindow => {
+            "Opens your own terminal, with full colors, and keeps it open when the script ends."
+        }
         _ => "Runs automatically and streams live output in the box below.",
     };
 
@@ -97,6 +100,15 @@ pub(super) fn view_add_script_body<'a>(
                     draft.mode == ScriptMode::Silent
                 ))
                 .on_press(Message::DraftEdited(DraftEdit::Mode(ScriptMode::Silent))),
+            button(text("Terminal window").size(12))
+                .padding([5, 11])
+                .style(theme::pill_button(
+                    palette,
+                    draft.mode == ScriptMode::TerminalWindow
+                ))
+                .on_press(Message::DraftEdited(DraftEdit::Mode(
+                    ScriptMode::TerminalWindow
+                ))),
             space().width(Fill),
             button(
                 text(if draft.needs_arg {
@@ -192,7 +204,9 @@ pub(super) fn view_add_script_body<'a>(
     );
 
     scrollable(
-        column![title_row, cmd_row, desc_row, mode_row, timeout_row, actions]
+        column![title_row, cmd_row, desc_row, mode_row]
+            .push((draft.mode != ScriptMode::TerminalWindow).then_some(timeout_row))
+            .push(actions)
             .spacing(12)
             .padding(20),
     )

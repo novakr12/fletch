@@ -450,6 +450,18 @@ impl App {
         script: ScriptCommand,
         arg: Option<String>,
     ) -> Task<Message> {
+        if script.mode == ScriptMode::TerminalWindow {
+            self.mode = PaletteMode::Search;
+            let hide = self.hide_window();
+            let failed = format!("Couldn't open a terminal for {}", script.title);
+            let open = named_action(
+                failed,
+                move || scripts::open_script_in_terminal(&script, arg.as_deref()),
+                None,
+            );
+            return Task::batch([open, hide]);
+        }
+
         if script.mode == ScriptMode::Silent {
             let script_clone = script.clone();
             let title = script.title.clone();

@@ -1,4 +1,6 @@
 use super::{MAX_OUTPUT_BYTES, ScriptCommand, ScriptEvent, ScriptMode, ScriptOutput};
+#[cfg(unix)]
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, BufRead, BufReader};
 use std::path::Path;
@@ -618,6 +620,61 @@ fn read_first_line(path: &Path) -> Option<String> {
     Some(line)
 }
 
+#[cfg(unix)]
+const TERMINAL_WRAPPER: &str = r#"trap : INT
+"$@"
+code=$?
+if [ "$code" = 0 ]; then
+  printf '\nDone. Press Enter to close.'
+else
+  printf '\nStopped with code %s. Press Enter to close.' "$code"
+fi
+read -r _"#;
+
+#[cfg(unix)]
+fn terminal_argv(script: &ScriptCommand, arg: Option<&str>) -> Vec<OsString> {
+    let mut argv: Vec<OsString> = ["sh", "-c", TERMINAL_WRAPPER, "fletch"]
+        .map(OsString::from)
+        .to_vec();
+    if let Some(value) = arg {
+        argv.push("env".into());
+        argv.push(format!("FLETCH_ARG={value}").into());
+    }
+    argv.extend(script_interpreter(&script.path).map(OsString::from));
+    argv.push(script.path.clone().into());
+    argv.extend(arg.map(OsString::from));
+    argv
+}
+
+/// Run a script in the user's own terminal and keep the window open afterwards.
+#[cfg(unix)]
+pub fn open_script_in_terminal(script: &ScriptCommand, arg: Option<&str>) -> io::Result<()> {
+    crate::apps::open_in_terminal(&terminal_argv(script, arg))
+}
+
+/// Run a script in a new console and keep the window open afterwards.
+#[cfg(target_os = "windows")]
+pub fn open_script_in_terminal(script: &ScriptCommand, arg: Option<&str>) -> io::Result<()> {
+    use super::store::ps_single_quote;
+    use std::os::windows::process::CommandExt;
+
+    let mut call = String::from("&");
+    let path = script.path.to_string_lossy();
+    let interp = script_interpreter(&script.path).filter(|i| *i != "powershell");
+    for part in interp.into_iter().chain([path.as_ref()]).chain(arg) {
+        call.push(' ');
+        call.push_str(&ps_single_quote(part));
+    }
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-NoExit"])
+        .args(["-Command", &call])
+        .creation_flags(crate::CREATE_NEW_CONSOLE);
+    if let Some(value) = arg {
+        cmd.env("FLETCH_ARG", value);
+    }
+    cmd.spawn().map(drop)
+}
+
 fn script_interpreter(path: &Path) -> Option<&'static str> {
     // On Unix, respect explicit `#!` shebangs on executable scripts directly.
     #[cfg(unix)]
@@ -740,6 +797,39 @@ mod tests {
         let part2 = decode_utf8_streaming(&mut carry);
         assert_eq!(format!("{part1}{part2}"), full);
         assert!(carry.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_window_runs_the_script_and_waits_for_enter() {
+        let dir = std::env::temp_dir().join(format!("fletch-terminal-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create dir");
+        let path = dir.join("my script.sh");
+        fs::write(
+            &path,
+            "# @fletch.mode terminal-window\necho \"$1|$FLETCH_ARG|$#\"\nexit $#\n",
+        )
+        .expect("write script");
+        let script = discover_scripts_in(&dir).remove(0);
+        assert_eq!(script.mode, ScriptMode::TerminalWindow);
+        assert_eq!(script.timeout_secs, 0);
+
+        let run = |arg| {
+            let argv = terminal_argv(&script, arg);
+            let output = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .env_remove("FLETCH_ARG")
+                .stdin(Stdio::null())
+                .output()
+                .expect("run wrapper");
+            String::from_utf8(output.stdout).expect("utf8")
+        };
+        assert_eq!(run(None), "||0\n\nDone. Press Enter to close.");
+        assert_eq!(
+            run(Some("it's $HOME; a b")),
+            "it's $HOME; a b|it's $HOME; a b|1\n\nStopped with code 1. Press Enter to close."
+        );
+        fs::remove_dir_all(&dir).expect("clean up");
     }
 
     #[cfg(unix)]

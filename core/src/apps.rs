@@ -1,6 +1,8 @@
 #[cfg(target_os = "linux")]
 use std::collections::HashMap;
 use std::collections::HashSet;
+#[cfg(not(target_os = "windows"))]
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -626,6 +628,42 @@ fn walk_desktop_files(root: &Path) -> Vec<PathBuf> {
     files
 }
 
+/// Run a command in the user's terminal emulator.
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn open_in_terminal<S: AsRef<OsStr>>(argv: &[S]) -> io::Result<()> {
+    if let Ok(term) = std::env::var("TERMINAL")
+        && !term.trim().is_empty()
+    {
+        let mut cmd = Command::new(term.trim());
+        cmd.arg("-e").args(argv);
+        if crate::spawn_detached(cmd).is_ok() {
+            return Ok(());
+        }
+    }
+    let terminals: [(&str, &[&str]); 9] = [
+        ("xdg-terminal-exec", &[]),
+        ("ghostty", &["-e"]),
+        ("kitty", &["--"]),
+        ("alacritty", &["-e"]),
+        ("foot", &["--"]),
+        ("wezterm", &["start", "--"]),
+        ("gnome-terminal", &["--"]),
+        ("konsole", &["-e"]),
+        ("xterm", &["-e"]),
+    ];
+    for (term, flag) in terminals {
+        let mut cmd = Command::new(term);
+        cmd.args(flag).args(argv);
+        if crate::spawn_detached(cmd).is_ok() {
+            return Ok(());
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "no terminal emulator found",
+    ))
+}
+
 /// Launch an application detached from the current process.
 pub fn launch_app(app: &AppEntry) -> io::Result<()> {
     #[cfg(target_os = "windows")]
@@ -644,37 +682,7 @@ pub fn launch_app(app: &AppEntry) -> io::Result<()> {
         };
 
         if app.terminal {
-            if let Ok(term) = std::env::var("TERMINAL")
-                && !term.trim().is_empty()
-            {
-                let mut cmd = Command::new(term.trim());
-                cmd.arg("-e").arg(program).args(args);
-                if crate::spawn_detached(cmd).is_ok() {
-                    return Ok(());
-                }
-            }
-            let terminals: [(&str, &[&str]); 9] = [
-                ("xdg-terminal-exec", &[]),
-                ("ghostty", &["-e"]),
-                ("kitty", &["--"]),
-                ("alacritty", &["-e"]),
-                ("foot", &["--"]),
-                ("wezterm", &["start", "--"]),
-                ("gnome-terminal", &["--"]),
-                ("konsole", &["-e"]),
-                ("xterm", &["-e"]),
-            ];
-            for (term, flag) in terminals {
-                let mut cmd = Command::new(term);
-                cmd.args(flag).arg(program).args(args);
-                if crate::spawn_detached(cmd).is_ok() {
-                    return Ok(());
-                }
-            }
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "no terminal emulator found to launch terminal application",
-            ));
+            return open_in_terminal(&argv);
         }
 
         let mut cmd = Command::new(program);

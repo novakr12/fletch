@@ -4,7 +4,7 @@ mod terminal;
 
 #[cfg(unix)]
 pub use runner::stop_running_scripts;
-pub use runner::{StreamingScript, run_script, spawn_script_stream};
+pub use runner::{StreamingScript, open_script_in_terminal, run_script, spawn_script_stream};
 pub use store::{
     create_script, create_script_in, delete_script, delete_script_in, discover_scripts,
     discover_scripts_in, humanize_filename, parse_script_metadata, read_script_body, update_script,
@@ -28,11 +28,12 @@ pub enum ScriptMode {
     Compact,
     Full,
     Interactive,
+    TerminalWindow,
 }
 
 pub fn default_timeout_secs(mode: ScriptMode) -> u64 {
     match mode {
-        ScriptMode::Interactive => 0,
+        ScriptMode::Interactive | ScriptMode::TerminalWindow => 0,
         _ => DEFAULT_TIMEOUT_SECS,
     }
 }

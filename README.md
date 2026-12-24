@@ -42,7 +42,7 @@ Run `fletch --help` for all CLI flags (`--toggle`, `--show`, `--clipboard`, `--a
 
 ## Scripts
 
-Add and edit scripts from the **Scripts** tab, via `fletch --add-script`, or by placing `.sh`, `.py`, `.js`, or `.ps1` files in `~/.config/fletch/scripts/` (`%APPDATA%\fletch\scripts\` on Windows). Optional `@fletch.*` header comments customize `title`, `description`, `mode` (`full`, `interactive`, `silent`), `arg`, and `timeout` in seconds (30 by default, up to 3600; `0` means no limit). Interactive scripts have no limit unless you set one. Scripts added with an older version keep their 30 second limit until you choose **No limit** in Edit.
+Add and edit scripts from the **Scripts** tab, via `fletch --add-script`, or by placing `.sh`, `.py`, `.js`, or `.ps1` files in `~/.config/fletch/scripts/` (`%APPDATA%\fletch\scripts\` on Windows). Optional `@fletch.*` header comments customize `title`, `description`, `mode` (`full`, `interactive`, `silent`, `terminal-window`), `arg`, and `timeout` in seconds (30 by default, up to 3600; `0` means no limit). Interactive scripts have no limit unless you set one. `terminal-window` opens the script in your own terminal, with full colors and no time limit, and keeps the window open when it ends. Scripts added with an older version keep their 30 second limit until you choose **No limit** in Edit.
 
 While a script runs, its output fills the window, and `PgUp` / `PgDn` scroll it. Press `↑` / `↓` or `Tab`, or start typing, to get back to the results; the log then shrinks to a panel at the bottom. **Expand** and **Shrink** switch between the two sizes. Only one script with output runs at a time.
 
