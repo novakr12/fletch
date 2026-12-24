@@ -1,9 +1,11 @@
 use super::rule;
+use super::shortcut_field::shortcut_field;
 use crate::app::model::{DraftEdit, ScriptDraft};
 use crate::app::{App, Message, ScriptRunState};
 use crate::theme::{self, Palette};
 use fletch_core::scripts::ScriptMode;
 use iced::font::{self, Font};
+use iced::keyboard::{Key, key::Named};
 use iced::widget::text::Wrapping;
 use iced::widget::{Column, button, column, container, row, scrollable, space, text, text_input};
 use iced::{Alignment, Element, Fill, Length, Padding};
@@ -389,16 +391,19 @@ pub(super) fn view_script_run_drawer<'a>(
         } else {
             "Type input and press Enter (or Enter to continue)…"
         };
+        let field = text_input(placeholder, &run.input)
+            .id(app.script_stdin_id.clone())
+            .secure(run.mask_input)
+            .on_input(Message::ScriptStdinChanged)
+            .on_submit(Message::ScriptStdinSubmit)
+            .size(12)
+            .padding([6, 9])
+            .style(theme::form_input(palette))
+            .width(Fill);
         let input_row = row![
-            text_input(placeholder, &run.input)
-                .id(app.script_stdin_id.clone())
-                .secure(run.mask_input)
-                .on_input(Message::ScriptStdinChanged)
-                .on_submit(Message::ScriptStdinSubmit)
-                .size(12)
-                .padding([6, 9])
-                .style(theme::form_input(palette))
-                .width(Fill),
+            shortcut_field(field, |key, modifiers| {
+                !matches!(key, Key::Named(Named::Delete)) && app.is_shortcut(key, modifiers)
+            }),
             button(text(if run.mask_input { "Show" } else { "Hide" }).size(11))
                 .padding([5, 9])
                 .style(theme::subtle_button(palette))

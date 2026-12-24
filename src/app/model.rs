@@ -6,7 +6,8 @@ use fletch_core::fuzzy;
 use fletch_core::scripts::{ScriptCommand, ScriptMode};
 use fletch_core::system::SystemCommand;
 use fletch_core::windows::WindowEntry;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaletteMode {
@@ -499,6 +500,20 @@ pub fn rank_results(
         .collect()
 }
 
+pub(super) fn delete_confirmed(
+    pending: &mut Option<(PathBuf, Instant)>,
+    path: &Path,
+    now: Instant,
+) -> bool {
+    let confirmed = pending.take().is_some_and(|(asked, at)| {
+        asked == path && now.duration_since(at).as_secs() < super::TOAST_TTL_SECS
+    });
+    if !confirmed {
+        *pending = Some((path.to_path_buf(), now));
+    }
+    confirmed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -661,5 +676,19 @@ mod tests {
 
         draft.apply(DraftEdit::ToggleArg);
         assert!(!draft.needs_arg);
+    }
+
+    #[test]
+    fn deleting_a_script_needs_a_second_press_on_the_same_script() {
+        let (one, two) = (Path::new("one.sh"), Path::new("two.sh"));
+        let start = Instant::now();
+        let later = start + std::time::Duration::from_secs(10);
+        let mut pending = None;
+
+        assert!(!delete_confirmed(&mut pending, one, start));
+        assert!(!delete_confirmed(&mut pending, two, start));
+        assert!(delete_confirmed(&mut pending, two, start));
+        assert!(!delete_confirmed(&mut pending, two, start));
+        assert!(!delete_confirmed(&mut pending, two, later));
     }
 }

@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           fletch
-Version:        0.1.9
+Version:        0.1.10
 Release:        1%{?dist}
 Summary:        Fast command palette, app launcher, clipboard hub, and script runner
 
@@ -76,6 +76,12 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Fletch.svg
 
 %changelog
+* Thu Dec 24 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.10-1
+- Arrow keys and Tab work in the launcher while a script runs
+- Starting a second script no longer stops the running one
+- Esc hides the window with one press
+- Ctrl+Delete deletes the selected script, after a second press
+
 * Wed Dec 23 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.9-1
 - Add a button that checks for new versions
 - Fix a crash when typing words with letters like č or š

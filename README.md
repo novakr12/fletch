@@ -37,14 +37,14 @@ Run `fletch --help` for all CLI flags (`--toggle`, `--show`, `--clipboard`, `--a
 | `Tab` | Cycle filter (`All` / `Apps` / `Windows` / `Files` / `Scripts`) |
 | `Alt+V` / `Alt+1`–`9` | Toggle clipboard / quick-copy entry |
 | `Ctrl+Enter` | Pin clipboard item / reveal file |
-| `Ctrl+E` / `Ctrl+Delete` | Edit / delete script |
+| `Ctrl+E` / `Ctrl+Delete` | Edit / delete script (press twice to delete) |
 | `Ctrl+,` / `Esc` | Open settings / back or hide |
 
 ## Scripts
 
 Add and edit scripts from the **Scripts** tab, via `fletch --add-script`, or by placing `.sh`, `.py`, `.js`, or `.ps1` files in `~/.config/fletch/scripts/` (`%APPDATA%\fletch\scripts\` on Windows). Optional `@fletch.*` header comments customize `title`, `description`, `mode` (`full`, `interactive`, `silent`), `arg`, and `timeout`.
 
-While a script runs, its output fills the window. Start typing or press `Tab` to get back to the results; the log then shrinks to a panel at the bottom. **Expand** and **Shrink** switch between the two sizes.
+While a script runs, its output fills the window, and `PgUp` / `PgDn` scroll it. Press `↑` / `↓` or `Tab`, or start typing, to get back to the results; the log then shrinks to a panel at the bottom. **Expand** and **Shrink** switch between the two sizes. Only one script with output runs at a time.
 
 ## Build from source
 

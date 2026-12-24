@@ -4,7 +4,7 @@ resolver = "3"
 
 [package]
 name = "fletch"
-version = "0.1.9"
+version = "0.1.10"
 edition = "2024"
 description = "Lightweight native command palette, app launcher, clipboard hub, and script runner"
 license = "AGPL-3.0-or-later"
@@ -13,6 +13,7 @@ publish = false
 
 [dependencies]
 iced = { version = "0.14", default-features = false, features = [
+    "advanced",
     "crisp",
     "image-without-codecs",
     "linux-theme-detection",

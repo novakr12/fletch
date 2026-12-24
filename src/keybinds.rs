@@ -435,6 +435,27 @@ impl ParsedKeybinds {
     }
 }
 
+pub fn quick_copy_index(key: &Key, modifiers: Modifiers) -> Option<usize> {
+    let Key::Character(c) = key else {
+        return None;
+    };
+    let digit: usize = c.parse().ok()?;
+    (modifiers.alt() && !modifiers.control() && (1..=9).contains(&digit)).then(|| digit - 1)
+}
+
+pub fn selection_step(key: &Key, modifiers: Modifiers) -> Option<isize> {
+    match key {
+        Key::Named(Named::ArrowDown) => Some(1),
+        Key::Named(Named::ArrowUp) => Some(-1),
+        Key::Character(c) if modifiers.control() => match c.as_str() {
+            "j" | "J" | "n" | "N" => Some(1),
+            "k" | "K" | "p" | "P" => Some(-1),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -533,5 +554,32 @@ mod tests {
             record_from_event(&Key::Named(Named::F2), Modifiers::empty(), true),
             RecordOutcome::Invalid(_)
         ));
+    }
+
+    #[test]
+    fn alt_digits_pick_a_clipboard_entry() {
+        let index = |c: &str, modifiers| quick_copy_index(&Key::Character(c.into()), modifiers);
+        assert_eq!(index("1", Modifiers::ALT), Some(0));
+        assert_eq!(index("9", Modifiers::ALT), Some(8));
+        assert_eq!(index("0", Modifiers::ALT), None);
+        assert_eq!(index("1", Modifiers::empty()), None);
+        assert_eq!(index("1", Modifiers::ALT | Modifiers::CTRL), None);
+    }
+
+    #[test]
+    fn arrows_and_ctrl_letters_move_the_selection() {
+        let step = |key: Key, modifiers| selection_step(&key, modifiers);
+        assert_eq!(
+            step(Key::Named(Named::ArrowDown), Modifiers::empty()),
+            Some(1)
+        );
+        assert_eq!(
+            step(Key::Named(Named::ArrowUp), Modifiers::empty()),
+            Some(-1)
+        );
+        assert_eq!(step(Key::Character("j".into()), Modifiers::CTRL), Some(1));
+        assert_eq!(step(Key::Character("k".into()), Modifiers::CTRL), Some(-1));
+        assert_eq!(step(Key::Character("j".into()), Modifiers::empty()), None);
+        assert_eq!(step(Key::Named(Named::PageDown), Modifiers::empty()), None);
     }
 }

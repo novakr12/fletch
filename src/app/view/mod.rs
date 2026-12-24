@@ -2,6 +2,7 @@ mod clipboard;
 mod scripts;
 mod search;
 mod settings;
+mod shortcut_field;
 
 use super::model::{PaletteMode, SearchFilter};
 use super::{App, Message};
@@ -11,6 +12,7 @@ use iced::widget::{
     Column, button, column, container, row, scrollable, space, stack, text, text_input,
 };
 use iced::{Alignment, Color, Element, Fill, Padding};
+use shortcut_field::shortcut_field;
 
 pub fn render(app: &App) -> Element<'_, Message> {
     let palette = app.palette();
@@ -168,24 +170,26 @@ fn view_header(app: &App, palette: Palette) -> Element<'_, Message> {
                 PaletteMode::Clipboard => "Filter copied text & images…",
                 _ => "Search apps, windows, files, math, !bangs…",
             };
-            text_input(placeholder, &app.query)
+            let field = text_input(placeholder, &app.query)
                 .id(app.search_input_id.clone())
                 .on_input(Message::QueryChanged)
                 .size(19)
                 .padding([6, 4])
                 .style(theme::search_input(palette))
-                .width(Fill)
-                .into()
+                .width(Fill);
+            shortcut_field(field, |key, modifiers| app.is_shortcut(key, modifiers))
         }
-        PaletteMode::ScriptArg { script: _, input } => text_input("Enter argument…", input)
-            .id(app.script_arg_input_id.clone())
-            .on_input(Message::ScriptArgChanged)
-            .on_submit(Message::ScriptArgSubmit)
-            .size(18)
-            .padding([6, 4])
-            .style(theme::search_input(palette))
-            .width(Fill)
-            .into(),
+        PaletteMode::ScriptArg { script: _, input } => {
+            let field = text_input("Enter argument…", input)
+                .id(app.script_arg_input_id.clone())
+                .on_input(Message::ScriptArgChanged)
+                .on_submit(Message::ScriptArgSubmit)
+                .size(18)
+                .padding([6, 4])
+                .style(theme::search_input(palette))
+                .width(Fill);
+            shortcut_field(field, |key, modifiers| app.is_shortcut(key, modifiers))
+        }
         PaletteMode::Settings => text("Preferences & Index")
             .size(18)
             .color(palette.text)
@@ -267,11 +271,18 @@ fn view_footer(app: &App, palette: Palette) -> Element<'_, Message> {
             PaletteMode::Search
                 if app.script_log_expanded() && app.interactive_script_running() =>
             {
-                key_hint(palette, "↵", "Send")
+                row![
+                    key_hint(palette, "↵", "Send"),
+                    key_hint(palette, "↑↓", "Results"),
+                    key_hint(palette, "PgUp/PgDn", "Scroll"),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center)
+                .into()
             }
             PaletteMode::Search if app.script_log_expanded() => row![
-                key_hint(palette, "↑↓", "Scroll"),
-                key_hint(palette, &app.parsed_keybinds.next_filter_label, "Results"),
+                key_hint(palette, "↑↓", "Results"),
+                key_hint(palette, "PgUp/PgDn", "Scroll"),
             ]
             .spacing(12)
             .align_y(Alignment::Center)

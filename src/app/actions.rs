@@ -427,11 +427,10 @@ impl App {
             return Task::batch([switch_task, run_task]);
         }
 
-        // Cancel any previous running script before starting a new one.
-        if let Some(prev) = self.script_run.take()
-            && let Some(cancel) = prev.cancel
-        {
-            let _ = cancel.send(());
+        if let Some(run) = self.script_run.as_ref().filter(|r| r.running) {
+            let text = format!("{} is still running. Stop it first.", run.title);
+            self.set_toast(text, true);
+            return Task::none();
         }
 
         let interactive = script.mode == ScriptMode::Interactive;

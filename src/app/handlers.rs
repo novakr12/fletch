@@ -92,12 +92,7 @@ impl App {
             return Task::none();
         }
         self.opened_at = Some(Instant::now());
-        let focus_id = match self.mode {
-            PaletteMode::ScriptArg { .. } => self.script_arg_input_id.clone(),
-            PaletteMode::AddScript(_) => self.add_script_title_id.clone(),
-            _ => self.search_input_id.clone(),
-        };
-        let mut tasks = vec![window::gain_focus(id), operation::focus(focus_id)];
+        let mut tasks = vec![window::gain_focus(id), self.focus_main_input()];
         if let Some(run) = self.script_run.as_mut()
             && run.follow_output
         {
@@ -603,7 +598,7 @@ impl App {
         } else if self.script_run.as_ref().is_some_and(|r| !r.running) {
             self.script_run = None;
             self.reset_scroll_state();
-            self.sync_selection_target(true)
+            Task::batch([self.sync_selection_target(true), self.focus_main_input()])
         } else {
             self.hide_window()
         }

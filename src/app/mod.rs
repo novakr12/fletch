@@ -23,7 +23,7 @@ use fletch_core::updates::{self, UpdateCheck};
 use fletch_core::windows::{self, WindowEntry};
 use iced::futures::channel::mpsc as futures_mpsc;
 use iced::futures::{SinkExt, Stream};
-use iced::keyboard::{self, Key, key::Named};
+use iced::keyboard::{self, Key, Modifiers, key::Named};
 use iced::time::{self, Duration};
 use iced::widget::{
     Id, image, operation,
@@ -31,7 +31,8 @@ use iced::widget::{
 };
 use iced::{Element, Subscription, Task, Theme, stream, window};
 use model::{
-    DraftEdit, PaletteMode, RankedItem, ScriptDraft, SearchFilter, SearchItem, rank_results,
+    DraftEdit, PaletteMode, RankedItem, ScriptDraft, SearchFilter, SearchItem, delete_confirmed,
+    rank_results,
 };
 use scroll::{reconcile_results_scrolled, reconcile_script_log_scrolled};
 use std::path::PathBuf;
@@ -50,7 +51,6 @@ pub(super) const SEARCH_LIST_PAD_Y: f32 = 4.0;
 pub(super) const CLIP_LIST_PAD_Y: f32 = 2.0;
 const BLUR_GRACE_MS: u128 = 350;
 const TOAST_TTL_SECS: u64 = 3;
-const LOG_LINE_SCROLL: f32 = 45.0;
 const LOG_PAGE_SCROLL: f32 = 300.0;
 pub(super) const MAX_CACHED_ICONS: usize = 128;
 pub(super) const MAX_CACHED_CLIP_THUMBS: usize = 48;
@@ -325,6 +325,7 @@ pub struct App {
     pub(super) last_frame: Option<Instant>,
     pub(super) last_polled_clip_id: Option<String>,
     pub(super) hovered_script_row: Option<usize>,
+    pending_delete: Option<(PathBuf, Instant)>,
     pub(super) update_check: UpdateCheck,
 }
 
@@ -441,6 +442,7 @@ impl App {
             last_frame: None,
             last_polled_clip_id: None,
             hovered_script_row: None,
+            pending_delete: None,
             update_check: UpdateCheck::default(),
         };
         app.recompute_clipboard_filter();
@@ -582,15 +584,20 @@ impl App {
         };
 
         let snap = self.sync_selection_target(true);
-        let focus = match self.mode {
-            PaletteMode::ScriptArg { .. } => operation::focus(self.script_arg_input_id.clone()),
-            PaletteMode::AddScript(_) => operation::focus(self.add_script_title_id.clone()),
-            PaletteMode::Search | PaletteMode::Clipboard => {
-                operation::focus(self.search_input_id.clone())
-            }
-            PaletteMode::Settings => Task::none(),
-        };
+        let focus = self.focus_main_input();
         Task::batch([media_task, snap, focus])
+    }
+
+    pub(super) fn focus_main_input(&self) -> Task<Message> {
+        let id = match self.mode {
+            PaletteMode::ScriptArg { .. } => &self.script_arg_input_id,
+            PaletteMode::AddScript(_) => &self.add_script_title_id,
+            _ if self.script_log_expanded() && self.interactive_script_running() => {
+                &self.script_stdin_id
+            }
+            _ => &self.search_input_id,
+        };
+        operation::focus(id.clone())
     }
 
     fn window_settings() -> window::Settings {
@@ -666,14 +673,8 @@ impl App {
             self.ensure_clipboard_preview(),
         ]);
 
-        let focus_id = match self.mode {
-            PaletteMode::ScriptArg { .. } => self.script_arg_input_id.clone(),
-            PaletteMode::AddScript(_) => self.add_script_title_id.clone(),
-            _ => self.search_input_id.clone(),
-        };
-
         let win_task = if let Some(id) = self.window_id {
-            Task::batch([window::gain_focus(id), operation::focus(focus_id)])
+            Task::batch([window::gain_focus(id), self.focus_main_input()])
         } else {
             let (id, opened) = window::open(Self::window_settings());
             self.window_id = Some(id);
@@ -745,6 +746,18 @@ impl App {
         Task::batch([self.sync_selection_target(true), restore_log])
     }
 
+    fn show_results(&mut self) -> Task<Message> {
+        if self.mode != PaletteMode::Search {
+            return Task::none();
+        }
+        let focus = if self.interactive_script_running() {
+            operation::focus(self.search_input_id.clone())
+        } else {
+            Task::none()
+        };
+        Task::batch([self.set_script_log_expanded(false), focus])
+    }
+
     fn apply_recorded_keybind(&mut self, target: KeybindTarget, chord: KeyChord) {
         let formatted = chord.format();
         let peers: &[KeybindTarget] = if target.is_global() {
@@ -784,8 +797,49 @@ impl App {
         self.set_toast(format!("Updated {} to {formatted}", target.label()), false);
     }
 
+    fn selected_script(&self) -> Option<&ScriptCommand> {
+        let index = self
+            .selected_index
+            .checked_sub(usize::from(self.has_instant_card()))?;
+        match &self.cached_results.get(index)?.item {
+            SearchItem::Script(script) => Some(script),
+            _ => None,
+        }
+    }
+
+    pub(super) fn is_shortcut(&self, key: &Key, modifiers: Modifiers) -> bool {
+        if matches!(key, Key::Named(Named::Escape)) {
+            return true;
+        }
+        let keys = &self.parsed_keybinds;
+        let anywhere = keys.open_settings.matches(key, modifiers)
+            || keys.toggle_clipboard.matches(key, modifiers);
+        match self.mode {
+            PaletteMode::Search => {
+                anywhere
+                    || keys.next_filter.matches(key, modifiers)
+                    || (self.selected_script().is_some()
+                        && (keys.edit_script.matches(key, modifiers)
+                            || keys.delete_script.matches(key, modifiers)))
+            }
+            PaletteMode::Clipboard => {
+                anywhere
+                    || keybinds::quick_copy_index(key, modifiers).is_some()
+                    || (matches!(key, Key::Named(Named::Delete))
+                        && (self.query.is_empty() || modifiers.control()))
+            }
+            _ => false,
+        }
+    }
+
     fn handle_key(&mut self, event: keyboard::Event) -> Task<Message> {
-        let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
+        let keyboard::Event::KeyPressed {
+            key,
+            modifiers,
+            repeat,
+            ..
+        } = event
+        else {
             return Task::none();
         };
 
@@ -817,11 +871,6 @@ impl App {
             return Task::none();
         }
 
-        // While an interactive script PTY prompt is open, avoid hijacking shortcuts.
-        if self.interactive_script_running() {
-            return Task::none();
-        }
-
         if self.parsed_keybinds.open_settings.matches(&key, modifiers) {
             return self.switch_mode(PaletteMode::Settings);
         }
@@ -842,7 +891,7 @@ impl App {
         if self.mode == PaletteMode::Search
             && self.parsed_keybinds.next_filter.matches(&key, modifiers)
         {
-            let shrink = self.set_script_log_expanded(false);
+            let shrink = self.show_results();
             self.filter = self.filter.next();
             self.selected_index = 0;
             self.hovered_script_row = None;
@@ -852,10 +901,10 @@ impl App {
             return Task::batch([shrink, self.ensure_visible_icons(), snap]);
         }
 
-        if self.script_log_expanded() {
+        let step = keybinds::selection_step(&key, modifiers);
+
+        if self.script_log_expanded() && step.is_none() {
             let delta = match key {
-                Key::Named(Named::ArrowUp) => -LOG_LINE_SCROLL,
-                Key::Named(Named::ArrowDown) => LOG_LINE_SCROLL,
                 Key::Named(Named::PageUp) => -LOG_PAGE_SCROLL,
                 Key::Named(Named::PageDown) => LOG_PAGE_SCROLL,
                 _ => return Task::none(),
@@ -869,69 +918,43 @@ impl App {
         if self.mode == PaletteMode::Search
             && self.parsed_keybinds.edit_script.matches(&key, modifiers)
         {
-            let offset = usize::from(self.has_instant_card());
-            if self.selected_index >= offset
-                && let Some(ranked) = self.cached_results.get(self.selected_index - offset)
-                && let SearchItem::Script(script) = &ranked.item
-            {
-                let script = script.clone();
-                return self.update(Message::OpenEditScript(script));
-            }
-            return Task::none();
+            return match self.selected_script().cloned() {
+                Some(script) => self.update(Message::OpenEditScript(script)),
+                None => Task::none(),
+            };
         }
 
         if self.mode == PaletteMode::Search
             && self.parsed_keybinds.delete_script.matches(&key, modifiers)
         {
-            let offset = usize::from(self.has_instant_card());
-            if self.selected_index >= offset
-                && let Some(ranked) = self.cached_results.get(self.selected_index - offset)
-                && let SearchItem::Script(script) = &ranked.item
-            {
-                return self.update(Message::DeleteScript(
-                    script.path.clone(),
-                    script.title.clone(),
-                ));
+            if let Some(script) = self.selected_script() {
+                let (path, title) = (script.path.clone(), script.title.clone());
+                if !repeat && delete_confirmed(&mut self.pending_delete, &path, Instant::now()) {
+                    return self.update(Message::DeleteScript(path, title));
+                }
+                let keys = &self.parsed_keybinds.delete_script_label;
+                let text = format!("Press {keys} again to delete \"{title}\"");
+                self.set_toast(text, true);
             }
             return Task::none();
         }
 
-        // Quick-paste items 1..9 in Clipboard mode via Alt+1..Alt+9.
         if self.mode == PaletteMode::Clipboard
-            && modifiers.alt()
-            && let Key::Character(ref c) = key
-            && c.len() == 1
-            && let Some(digit) = c.chars().next().and_then(|ch| ch.to_digit(10))
-            && (1..=9).contains(&digit)
-        {
-            let idx = (digit - 1) as usize;
-            if let Some(id) = self
+            && let Some(index) = keybinds::quick_copy_index(&key, modifiers)
+            && let Some(id) = self
                 .cached_clipboard_indices
-                .get(idx)
+                .get(index)
                 .and_then(|&i| self.clipboard.items.get(i))
                 .map(|item| item.id.clone())
-            {
-                return self.update(Message::ClipboardSelect(id));
-            }
+        {
+            return self.update(Message::ClipboardSelect(id));
+        }
+
+        if let Some(step) = step {
+            return self.move_selection(step);
         }
 
         match key {
-            Key::Named(Named::ArrowDown) => {
-                return self.move_selection(1);
-            }
-            Key::Named(Named::ArrowUp) => {
-                return self.move_selection(-1);
-            }
-            Key::Character(ref c)
-                if modifiers.control() && matches!(c.as_str(), "j" | "J" | "n" | "N") =>
-            {
-                return self.move_selection(1);
-            }
-            Key::Character(ref c)
-                if modifiers.control() && matches!(c.as_str(), "k" | "K" | "p" | "P") =>
-            {
-                return self.move_selection(-1);
-            }
             Key::Named(Named::Delete)
                 if self.mode == PaletteMode::Clipboard
                     && (self.query.is_empty() || modifiers.control()) =>
@@ -955,10 +978,11 @@ impl App {
     }
 
     fn move_selection(&mut self, delta: isize) -> Task<Message> {
+        let show = self.show_results();
         let total = self.total_selectable();
         if total == 0 {
             self.selected_index = 0;
-            return Task::none();
+            return show;
         }
         let next = if delta > 0 {
             (self.selected_index + 1).min(total - 1)
@@ -968,9 +992,9 @@ impl App {
         self.selected_index = next;
         let sync = self.sync_selection_target(false);
         if self.mode == PaletteMode::Clipboard {
-            Task::batch([sync, self.ensure_clipboard_preview()])
+            Task::batch([show, sync, self.ensure_clipboard_preview()])
         } else {
-            sync
+            Task::batch([show, sync])
         }
     }
 

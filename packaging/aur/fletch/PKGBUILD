@@ -1,5 +1,5 @@
 pkgname=fletch
-pkgver=0.1.9
+pkgver=0.1.10
 pkgrel=1
 pkgdesc='Fast command palette, app launcher, clipboard hub, and script runner'
 arch=('x86_64' 'aarch64')
