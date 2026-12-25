@@ -621,6 +621,8 @@ impl App {
                     log_max_scroll: 0.0,
                     log_snap_pending: true,
                     expanded: true,
+                    activity: 0,
+                    reminder: None,
                 });
                 self.mode = PaletteMode::Search;
                 self.reset_scroll_state();
@@ -647,6 +649,9 @@ impl App {
     pub(super) fn quit_app(&mut self) -> Task<Message> {
         crate::tray::shutdown();
         crate::hotkey::shutdown();
+        if let Some(run) = self.script_run.as_mut() {
+            run.reminder = None;
+        }
         #[cfg(unix)]
         {
             let stop = Task::future(async {

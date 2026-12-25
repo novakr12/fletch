@@ -47,10 +47,13 @@ impl App {
 
     pub(super) fn on_script_event(&mut self, run_id: u64, ev: ScriptEvent) -> Task<Message> {
         let mut was_interactive_finish = false;
+        let mut asking = None;
         {
             let Some(run) = self.script_run.as_mut().filter(|r| r.run_id == run_id) else {
                 return Task::none();
             };
+            run.activity = run.activity.wrapping_add(1);
+            run.reminder = None;
             match ev {
                 ScriptEvent::Output(chunk) => {
                     run.terminal.push_str(&chunk);
@@ -84,9 +87,24 @@ impl App {
                     }
                 }
             }
+            if run.running
+                && run.interactive
+                && (run.mask_input
+                    || run
+                        .terminal
+                        .current_line()
+                        .is_some_and(scripts::looks_like_question))
+            {
+                asking = Some(run.activity);
+            }
         }
         if was_interactive_finish {
             self.reset_scroll_state();
+        }
+        if let Some(activity) = asking {
+            return Task::perform(tokio::time::sleep(QUESTION_PAUSE), move |()| {
+                Message::ScriptQuiet(run_id, activity)
+            });
         }
         Task::none()
     }
@@ -95,24 +113,29 @@ impl App {
         if self.window_id != Some(id) {
             return Task::none();
         }
+        self.window_focused = true;
         self.opened_at = Some(Instant::now());
         if let Some(toast) = self.toast.as_mut() {
             toast.start_timer();
         }
         let mut tasks = vec![window::gain_focus(id), self.focus_main_input()];
-        if let Some(run) = self.script_run.as_mut()
-            && run.follow_output
-        {
-            run.log_snap_pending = true;
-            tasks.push(operation::snap_to(
-                self.script_log_scroll_id.clone(),
-                RelativeOffset::END,
-            ));
+        if let Some(run) = self.script_run.as_mut() {
+            run.reminder = None;
+            if run.follow_output {
+                run.log_snap_pending = true;
+                tasks.push(operation::snap_to(
+                    self.script_log_scroll_id.clone(),
+                    RelativeOffset::END,
+                ));
+            }
         }
         Task::batch(tasks)
     }
 
     pub(super) fn on_window_unfocused(&mut self, id: window::Id) -> Task<Message> {
+        if self.window_id == Some(id) {
+            self.window_focused = false;
+        }
         if self.config.close_on_blur
             && !self.mode.has_draft()
             && self.window_id == Some(id)
@@ -123,6 +146,64 @@ impl App {
             return self.hide_window();
         }
         Task::none()
+    }
+
+    pub(super) fn on_window_focused(&mut self, id: window::Id) -> Task<Message> {
+        if self.window_id == Some(id) {
+            self.window_focused = true;
+            if let Some(run) = self.script_run.as_mut() {
+                run.reminder = None;
+            }
+        }
+        Task::none()
+    }
+
+    pub(super) fn on_script_quiet(&mut self, run_id: u64, activity: u64) -> Task<Message> {
+        if self.window_id.is_some() && self.window_focused {
+            return Task::none();
+        }
+        let Some(run) = self
+            .script_run
+            .as_mut()
+            .filter(|r| r.run_id == run_id && r.activity == activity && r.running)
+        else {
+            return Task::none();
+        };
+        let title = format!("{} is waiting for you", run.title);
+        let line = run.terminal.current_line().unwrap_or("").trim();
+        let body = if line.is_empty() {
+            "It needs your input".to_string()
+        } else {
+            line.to_string()
+        };
+        #[cfg(target_os = "linux")]
+        {
+            let (tx, answered) = tokio::sync::oneshot::channel();
+            run.reminder = Some(tx);
+            Task::future(async move {
+                fletch_core::notify::wait_for_click(&title, &body, answered).await
+            })
+            .then(move |clicked| {
+                if clicked {
+                    Task::done(Message::ReminderClicked(run_id))
+                } else {
+                    Task::none()
+                }
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            crate::tray::show_note(&title, &body);
+            Task::none()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn on_reminder_clicked(&mut self, run_id: u64) -> Task<Message> {
+        if let Some(run) = self.script_run.as_mut().filter(|r| r.run_id == run_id) {
+            run.expanded = true;
+        }
+        self.show_window(Some(PaletteMode::Search))
     }
 
     pub(super) fn on_query_changed(&mut self, new_query: String) -> Task<Message> {
@@ -526,6 +607,8 @@ impl App {
             let mut payload = std::mem::take(&mut run.input).into_bytes();
             payload.push(b'\n');
             let _ = tx.send(payload);
+            run.activity = run.activity.wrapping_add(1);
+            run.reminder = None;
             run.mask_input = run.input_hidden;
             run.follow_output = true;
             run.has_unseen_output = false;

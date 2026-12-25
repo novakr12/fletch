@@ -435,6 +435,14 @@ pub fn looks_like_password_prompt(line: &str) -> bool {
     lower.contains("password") || lower.contains("passphrase") || lower.ends_with("pin:")
 }
 
+pub fn looks_like_question(line: &str) -> bool {
+    let lower = line.trim().to_ascii_lowercase();
+    lower.ends_with(':')
+        || lower.contains("y/n")
+        || lower.starts_with("press ")
+        || lower.split_whitespace().any(|word| word.ends_with('?'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -508,5 +516,26 @@ mod tests {
         assert!(!looks_like_password_prompt(
             "Password updated successfully."
         ));
+    }
+
+    #[test]
+    fn tells_questions_from_progress() {
+        for line in [
+            ":: Proceed with installation? [Y/n] ",
+            "Retry? (y)es/(N)o/(q)uit",
+            "Overwrite file (y/n) ",
+            "Enter a number: ",
+            "Press Enter to continue",
+        ] {
+            assert!(looks_like_question(line), "{line}");
+        }
+        for line in [
+            "",
+            "Downloading 45% [====>     ] 1.2 MiB/s",
+            "GET https://example.com/?page=2",
+            "Building fletch v0.1.13",
+        ] {
+            assert!(!looks_like_question(line), "{line}");
+        }
     }
 }

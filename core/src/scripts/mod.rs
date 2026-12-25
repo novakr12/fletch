@@ -10,7 +10,10 @@ pub use store::{
     discover_scripts_in, humanize_filename, parse_script_metadata, read_script_body, update_script,
     update_script_in,
 };
-pub use terminal::{TerminalBuffer, apply_terminal_output, looks_like_password_prompt, strip_ansi};
+pub use terminal::{
+    TerminalBuffer, apply_terminal_output, looks_like_password_prompt, looks_like_question,
+    strip_ansi,
+};
 
 use crate::calc::format_unix_utc;
 use crate::now_unix_secs;

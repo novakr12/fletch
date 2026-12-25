@@ -145,7 +145,7 @@ pub fn builtin_system_commands(media: Option<&MediaInfo>) -> Vec<SystemCommand> 
 }
 
 #[cfg(target_os = "linux")]
-async fn session_bus() -> io::Result<zbus::Connection> {
+pub(crate) async fn session_bus() -> io::Result<zbus::Connection> {
     static CONN: tokio::sync::OnceCell<zbus::Connection> = tokio::sync::OnceCell::const_new();
     CONN.get_or_try_init(|| async { zbus::Connection::session().await.map_err(io::Error::other) })
         .await

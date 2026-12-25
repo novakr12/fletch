@@ -51,6 +51,7 @@ pub(super) const SEARCH_LIST_PAD_Y: f32 = 4.0;
 pub(super) const CLIP_LIST_PAD_Y: f32 = 2.0;
 const BLUR_GRACE_MS: u128 = 350;
 const TOAST_TTL_SECS: u64 = 3;
+const QUESTION_PAUSE: Duration = Duration::from_secs(2);
 #[cfg(target_os = "linux")]
 const WATCH_START_LIMIT: Duration = Duration::from_secs(2);
 #[cfg(target_os = "linux")]
@@ -79,6 +80,8 @@ pub struct ScriptRunState {
     pub log_max_scroll: f32,
     pub log_snap_pending: bool,
     pub expanded: bool,
+    pub activity: u64,
+    pub reminder: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl ScriptRunState {
@@ -191,6 +194,7 @@ pub enum Message {
     WindowOpened(window::Id),
     WindowClosed(window::Id),
     WindowUnfocused(window::Id),
+    WindowFocused(window::Id),
     CloseRequested(window::Id),
     SystemThemeChanged(iced::theme::Mode),
     KeyPressed(keyboard::Event),
@@ -271,6 +275,9 @@ pub enum Message {
     ScriptStdinChanged(String),
     ScriptStdinSubmit,
     ScriptStdinToggleMask,
+    ScriptQuiet(u64, u64),
+    #[cfg(target_os = "linux")]
+    ReminderClicked(u64),
     SilentScriptFinished {
         title: String,
         result: Result<fletch_core::scripts::ScriptOutput, String>,
@@ -344,6 +351,7 @@ pub struct App {
     pub(super) bang_match: Option<BangMatch>,
     pub(super) direct_url: Option<String>,
     pub(super) window_id: Option<window::Id>,
+    window_focused: bool,
     open_pending: bool,
     pub(super) opened_at: Option<Instant>,
     pub(super) toast: Option<Toast>,
@@ -481,6 +489,7 @@ impl App {
             bang_match: None,
             direct_url: None,
             window_id: None,
+            window_focused: false,
             open_pending: false,
             opened_at: None,
             toast: None,
@@ -563,6 +572,7 @@ impl App {
             }),
             window::events().filter_map(|(id, ev)| match ev {
                 window::Event::Unfocused => Some(Message::WindowUnfocused(id)),
+                window::Event::Focused => Some(Message::WindowFocused(id)),
                 _ => None,
             }),
         ];
@@ -1151,6 +1161,7 @@ impl App {
                 Task::none()
             }
             Message::WindowUnfocused(id) => self.on_window_unfocused(id),
+            Message::WindowFocused(id) => self.on_window_focused(id),
             Message::CloseRequested(id) => {
                 if self.window_id == Some(id) {
                     self.hide_window()
@@ -1428,6 +1439,9 @@ impl App {
                 }
                 Task::none()
             }
+            Message::ScriptQuiet(run_id, activity) => self.on_script_quiet(run_id, activity),
+            #[cfg(target_os = "linux")]
+            Message::ReminderClicked(run_id) => self.on_reminder_clicked(run_id),
             Message::SilentScriptFinished { title, result } => {
                 self.on_silent_script_finished(title, result)
             }

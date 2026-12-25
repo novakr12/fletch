@@ -850,7 +850,7 @@ dependencies = [
 
 [[package]]
 name = "fletch"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "fletch-core",
  "iced",
@@ -865,7 +865,7 @@ dependencies = [
 
 [[package]]
 name = "fletch-core"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "arboard",
  "dirs",
@@ -3486,6 +3486,7 @@ version = "1.29.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
+ "getrandom",
  "js-sys",
  "serde_core",
  "wasm-bindgen",

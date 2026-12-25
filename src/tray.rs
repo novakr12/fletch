@@ -114,6 +114,13 @@ pub fn start(tx: UnboundedSender<TrayEvent>) {
 static TRAY_THREAD_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 #[cfg(target_os = "windows")]
+static TRAY_WINDOW: std::sync::atomic::AtomicPtr<core::ffi::c_void> =
+    std::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+#[cfg(target_os = "windows")]
+const HIGHEST_TRAY_ICON_ID: u32 = 4;
+
+#[cfg(target_os = "windows")]
 pub fn start(tx: UnboundedSender<TrayEvent>) {
     use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use std::sync::atomic::Ordering;
@@ -147,9 +154,10 @@ pub fn start(tx: UnboundedSender<TrayEvent>) {
         if let Some(icon) = icon {
             builder = builder.with_icon(icon);
         }
-        let Ok(_tray) = builder.build() else {
+        let Ok(tray) = builder.build() else {
             return;
         };
+        TRAY_WINDOW.store(tray.window_handle(), Ordering::Release);
 
         let tx_menu = tx.clone();
         MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |ev: MenuEvent| {
@@ -187,8 +195,48 @@ pub fn start(tx: UnboundedSender<TrayEvent>) {
     });
 }
 
+#[cfg(target_os = "windows")]
+pub fn show_note(title: &str, body: &str) {
+    use windows_sys::Win32::UI::Shell::{
+        NIF_INFO, NIIF_RESPECT_QUIET_TIME, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
+    };
+
+    let mut data = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: TRAY_WINDOW.load(std::sync::atomic::Ordering::Acquire),
+        uFlags: NIF_INFO,
+        dwInfoFlags: NIIF_RESPECT_QUIET_TIME,
+        ..unsafe { core::mem::zeroed() }
+    };
+    copy_text(&mut data.szInfoTitle, title);
+    copy_text(&mut data.szInfo, body);
+    for id in 1..=HIGHEST_TRAY_ICON_ID {
+        data.uID = id;
+        if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } != 0 {
+            break;
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn copy_text(target: &mut [u16], text: &str) {
+    let mut used = 0;
+    for letter in text.chars() {
+        let end = used + letter.len_utf16();
+        if end >= target.len() {
+            break;
+        }
+        letter.encode_utf16(&mut target[used..end]);
+        used = end;
+    }
+    target[used..].fill(0);
+}
+
 #[cfg(all(not(target_os = "linux"), not(target_os = "windows")))]
 pub fn start(_tx: UnboundedSender<TrayEvent>) {}
+
+#[cfg(all(not(target_os = "linux"), not(target_os = "windows")))]
+pub fn show_note(_title: &str, _body: &str) {}
 
 #[cfg(target_os = "windows")]
 pub fn shutdown() {
@@ -205,3 +253,15 @@ pub fn shutdown() {
 
 #[cfg(not(target_os = "windows"))]
 pub fn shutdown() {}
+
+#[cfg(test)]
+mod tests {
+    use super::copy_text;
+
+    #[test]
+    fn long_notes_are_cut_between_letters() {
+        let mut target = [7u16; 6];
+        copy_text(&mut target, "abcd😀");
+        assert_eq!(target, [97, 98, 99, 100, 0, 0]);
+    }
+}

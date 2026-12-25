@@ -7,6 +7,8 @@ pub mod files;
 pub mod frecency;
 pub mod fuzzy;
 pub mod ipc;
+#[cfg(target_os = "linux")]
+pub mod notify;
 pub mod scripts;
 pub mod system;
 pub mod updates;

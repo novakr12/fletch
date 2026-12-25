@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           fletch
-Version:        0.1.12
+Version:        0.1.13
 Release:        1%{?dist}
 Summary:        Fast command palette, app launcher, clipboard hub, and script runner
 
@@ -76,6 +76,9 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Fletch.svg
 
 %changelog
+* Fri Dec 25 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.13-1
+- Show a notification when a script needs your input while Fletch is hidden
+
 * Thu Dec 24 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.12-1
 - Open scripts in your own terminal with the new Terminal window choice
 

@@ -13,7 +13,7 @@ Fast, lightweight, local-first command palette for Linux and Windows — app lau
 - **Unified search**: launch apps, switch open windows, and find files from a single fuzzy prompt.
 - **Instant tools**: calculator, unit conversions, color previews, timestamps, direct URLs, and `!bangs` web search.
 - **Clipboard history**: text and image capture with side-by-side previews, pinning, and quick paste. On GNOME with Wayland, new entries are picked up when you open Fletch.
-- **Script runner**: add, edit, and run custom scripts with live streaming output and interactive terminal prompts.
+- **Script runner**: add, edit, and run custom scripts with live streaming output and interactive terminal prompts. A notification tells you when a script needs your input while Fletch is hidden.
 - **Themes & accents**: dark, light, and system themes with monochrome and color accent presets.
 - **Low overhead**: native background daemon with system tray and minimal memory usage.
 
