@@ -1,6 +1,12 @@
-# Fletch
+<p align="center">
+  <img src="assets/fletch.svg" width="96" alt="Fletch logo">
+</p>
+
+<h1 align="center">Fletch</h1>
 
 Fast, lightweight, local-first command palette for Linux and Windows — app launcher, clipboard hub, window switcher, and script runner in one native desktop app.
+
+![Fletch showing search results for apps, scripts and windows](screenshots/search.png)
 
 ## Features
 
