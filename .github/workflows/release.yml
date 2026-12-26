@@ -9,7 +9,7 @@ on:
       version:
         description: "Fletch release version (e.g. 0.1.15)"
         type: string
-        default: "0.1.15"
+        default: "0.1.16"
         required: true
       publish:
         description: "Create GitHub release"

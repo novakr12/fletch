@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           fletch
-Version:        0.1.15
+Version:        0.1.16
 Release:        1%{?dist}
 Summary:        Fast command palette, app launcher, clipboard hub, and script runner
 
@@ -83,6 +83,10 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Fletch.svg
 
 %changelog
+* Sat Dec 26 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.16-1
+- File search reuses a persistent index refreshed from file modification times, so lookups are much faster
+- On Windows, clipboard changes are detected as they happen instead of checking on a timer, which uses far less CPU
+
 * Sat Dec 26 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.15-1
 - Restart, Shut Down and Log Out need a second Enter, so one wrong key no longer ends your session
 - Clear Unpinned asks first and shows how many items it will delete

@@ -24,6 +24,14 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.1.16" date="2026-12-26">
+      <description>
+        <ul>
+          <li>File search reuses a persistent index refreshed from file modification times, so lookups are much faster.</li>
+          <li>On Windows, clipboard changes are detected as they happen instead of checking on a timer, which uses far less CPU.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.15" date="2026-12-26">
       <description>
         <ul>
