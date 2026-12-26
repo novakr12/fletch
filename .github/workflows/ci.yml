@@ -5,6 +5,8 @@ on:
     branches: ["**"]
   pull_request:
   workflow_call:
+  schedule:
+    - cron: "0 6 * * 1"
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -14,6 +16,19 @@ permissions:
   contents: read
 
 jobs:
+  audit:
+    name: Dependency security audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run cargo audit
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
   check:
     name: Format, lint, tests and build
     runs-on: ubuntu-24.04

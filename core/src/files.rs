@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::fs::OpenOptions;
 use std::io;
 use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "windows"))]
@@ -71,6 +72,21 @@ fn dir_mtime_nanos(dir: &Path) -> Option<u64> {
 fn read_index_cache(cache_path: &Path) -> Option<FileIndexCache> {
     let raw = std::fs::read(cache_path).ok()?;
     serde_json::from_slice(&raw).ok()
+}
+
+/// Persist the file index cache. The cached listing mirrors the user's home
+/// directory, so on Unix the temporary file is created with `0600` permissions
+/// and the atomic rename keeps it out of reach of other local users.
+fn write_index_cache(cache_path: &Path, bytes: &[u8]) -> io::Result<()> {
+    #[cfg(unix)]
+    let configure = |opts: &mut OpenOptions| {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    };
+    #[cfg(not(unix))]
+    let configure = |_opts: &mut OpenOptions| {};
+
+    crate::write_file_atomic_with(cache_path, bytes, configure)
 }
 
 /// A cache is fresh only when it was written for the same roots and cap, and
@@ -174,7 +190,7 @@ pub fn index_files_cached(
         entries,
     };
     if let Ok(json) = serde_json::to_vec(&cache) {
-        let _ = crate::write_file_atomic(cache_path, &json);
+        let _ = write_index_cache(cache_path, &json);
     }
     cache.entries
 }
@@ -424,6 +440,27 @@ mod tests {
 
         let second = index_files_cached(&cache_path, &roots, 100);
         assert_eq!(second, vec![sentinel]);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_file_is_only_readable_by_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (base, root, cache_path) = cache_fixture("perms");
+        let roots = [root.clone()];
+
+        let entries = index_files_cached(&cache_path, &roots, 100);
+        assert!(entries.iter().any(|e| e.name == "todo.md"));
+
+        let mode = fs::metadata(&cache_path)
+            .expect("cache metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "cache file must not be readable by others");
 
         let _ = fs::remove_dir_all(&base);
     }

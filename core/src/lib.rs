@@ -5,6 +5,8 @@ pub mod clipboard;
 pub mod config;
 pub mod files;
 pub mod frecency;
+#[cfg(test)]
+mod fuzz_tests;
 pub mod fuzzy;
 pub mod ipc;
 #[cfg(target_os = "linux")]
@@ -55,6 +57,18 @@ pub(crate) fn backup_corrupt_file(path: &Path) {
 
 /// Write bytes to `path` atomically via a unique sibling temporary file.
 pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_file_atomic_with(path, bytes, |_| {})
+}
+
+/// Like [`write_file_atomic`], but `configure` may adjust the [`OpenOptions`]
+/// used to create the sibling temporary file. Callers that persist data worth
+/// hiding from other local users (file names, clipboard contents) use this to
+/// request owner-only permissions on Unix.
+pub(crate) fn write_file_atomic_with(
+    path: &Path,
+    bytes: &[u8],
+    configure: impl FnOnce(&mut OpenOptions),
+) -> io::Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -67,6 +81,10 @@ pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .unwrap_or_else(|| "file".to_string());
     let pid = std::process::id();
 
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    configure(&mut options);
+
     let (tmp_path, mut file) = loop {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -74,11 +92,7 @@ pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
             .unwrap_or(0);
         let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
         let candidate = parent.join(format!(".{file_name}.{pid}.{nanos}.{seq}.tmp"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
+        match options.open(&candidate) {
             Ok(f) => break (candidate, f),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err),

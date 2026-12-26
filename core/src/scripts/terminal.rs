@@ -305,7 +305,10 @@ impl TerminalBuffer {
                 self.col = self.col.saturating_sub(csi_first_param(params, 1).max(1));
             }
             'C' => {
-                self.col = (self.col + csi_first_param(params, 1).max(1)).min(MAX_LINE_CHARS);
+                self.col = self
+                    .col
+                    .saturating_add(csi_first_param(params, 1).max(1))
+                    .min(MAX_LINE_CHARS);
             }
             'A' => {
                 self.row = self.row.saturating_sub(csi_first_param(params, 1).max(1));
