@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -9,13 +10,85 @@ use walkdir::{DirEntry, WalkDir};
 
 const MAX_INDEX_DEPTH: usize = 8;
 const IGNORED_DIRS: &[&str] = &["node_modules", "target", "build", "dist", "__pycache__"];
+const FILE_INDEX_CACHE_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Modification times (nanoseconds since the Unix epoch) of the directories a
+/// walk visited.
+type DirMtimes = Vec<(PathBuf, u64)>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileEntry {
     pub name: String,
     pub path: PathBuf,
     pub parent_display: String,
     pub is_dir: bool,
+}
+
+/// On-disk shape of the persistent file index cache. `dir_mtimes` holds the
+/// modification time (nanoseconds since the Unix epoch) of every directory that
+/// was visited while producing `entries`; if any of them changed the cache is
+/// considered stale and the walk is repeated.
+#[derive(Debug, Serialize, Deserialize)]
+struct FileIndexCache {
+    version: u32,
+    roots: Vec<PathBuf>,
+    max_files: usize,
+    dir_mtimes: DirMtimes,
+    entries: Vec<FileEntry>,
+}
+
+/// Location of the persistent file index cache.
+pub fn file_index_cache_path() -> PathBuf {
+    dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("fletch")
+        .join("file-index.json")
+}
+
+/// Deduplicate identical or nested roots so no directory is walked twice.
+fn active_roots(roots: &[PathBuf]) -> Vec<&Path> {
+    let mut active: Vec<&Path> = Vec::new();
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        if active.iter().any(|existing| root.starts_with(existing)) {
+            continue;
+        }
+        active.retain(|existing| !existing.starts_with(root));
+        active.push(root.as_path());
+    }
+    active
+}
+
+/// Directory modification time in nanoseconds since the Unix epoch.
+fn dir_mtime_nanos(dir: &Path) -> Option<u64> {
+    let modified = std::fs::metadata(dir).ok()?.modified().ok()?;
+    let elapsed = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+    u64::try_from(elapsed.as_nanos()).ok()
+}
+
+fn read_index_cache(cache_path: &Path) -> Option<FileIndexCache> {
+    let raw = std::fs::read(cache_path).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+/// A cache is fresh only when it was written for the same roots and cap, and
+/// every directory it recorded still carries the modification time it saw.
+fn cache_is_fresh(cache: &FileIndexCache, roots: &[PathBuf], max_files: usize) -> bool {
+    if cache.version != FILE_INDEX_CACHE_VERSION
+        || cache.roots.as_slice() != roots
+        || cache.max_files != max_files
+        || cache.dir_mtimes.is_empty()
+    {
+        return false;
+    }
+    for (dir, mtime) in &cache.dir_mtimes {
+        if dir_mtime_nanos(dir) != Some(*mtime) {
+            return false;
+        }
+    }
+    true
 }
 
 fn should_descend(entry: &DirEntry) -> bool {
@@ -63,29 +136,72 @@ pub fn index_files(roots: &[PathBuf], max_files: usize) -> Vec<FileEntry> {
     if max_files == 0 {
         return Vec::new();
     }
+    walk_files(&active_roots(roots), max_files, false).0
+}
 
+/// Return the file index for `roots`, reusing the mtime-validated cache stored
+/// at `cache_path` when it still describes the same roots, cap and directory
+/// contents. On a miss the walk runs, the cache is rewritten atomically, and
+/// the fresh entries are returned. `cache_path` is advisory: any read or write
+/// failure simply falls back to walking.
+pub fn index_files_cached(
+    cache_path: &Path,
+    roots: &[PathBuf],
+    max_files: usize,
+) -> Vec<FileEntry> {
+    if max_files == 0 {
+        return Vec::new();
+    }
+
+    let resolved = active_roots(roots);
+    let mut cache_roots: Vec<PathBuf> = Vec::with_capacity(resolved.len());
+    for root in &resolved {
+        cache_roots.push(root.to_path_buf());
+    }
+
+    if let Some(cached) = read_index_cache(cache_path)
+        && cache_is_fresh(&cached, &cache_roots, max_files)
+    {
+        return cached.entries;
+    }
+
+    let (entries, dir_mtimes) = walk_files(&resolved, max_files, true);
+    let cache = FileIndexCache {
+        version: FILE_INDEX_CACHE_VERSION,
+        roots: cache_roots,
+        max_files,
+        dir_mtimes,
+        entries,
+    };
+    if let Ok(json) = serde_json::to_vec(&cache) {
+        let _ = crate::write_file_atomic(cache_path, &json);
+    }
+    cache.entries
+}
+
+/// Interleaved walk over `active_roots`. When `record_dir_mtimes` is set, the
+/// modification time of every visited directory (including each root) is
+/// collected so the result can be cached and later validated.
+fn walk_files(
+    active_roots: &[&Path],
+    max_files: usize,
+    record_dir_mtimes: bool,
+) -> (Vec<FileEntry>, DirMtimes) {
     let home = dirs::home_dir();
     let mut results = Vec::new();
+    let mut dir_mtimes: DirMtimes = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
 
-    // Deduplicate identical or nested roots up front to avoid redundant walks.
-    let mut active_roots: Vec<&Path> = Vec::new();
-    for root in roots {
-        if !root.is_dir() {
-            continue;
+    if record_dir_mtimes {
+        for root in active_roots {
+            if let Some(mtime) = dir_mtime_nanos(root) {
+                dir_mtimes.push((root.to_path_buf(), mtime));
+            }
         }
-        if active_roots
-            .iter()
-            .any(|existing| root.starts_with(existing))
-        {
-            continue;
-        }
-        active_roots.retain(|existing| !existing.starts_with(root));
-        active_roots.push(root.as_path());
     }
 
     let mut walkers: Vec<_> = active_roots
-        .into_iter()
+        .iter()
         .map(|root| {
             WalkDir::new(root)
                 .max_depth(MAX_INDEX_DEPTH)
@@ -107,30 +223,37 @@ pub fn index_files(roots: &[PathBuf], max_files: usize) -> Vec<FileEntry> {
                 if entry.depth() == 0 {
                     continue;
                 }
+                let path = entry.path().to_path_buf();
+                let is_dir = entry.file_type().is_dir();
+                if is_dir
+                    && record_dir_mtimes
+                    && let Some(mtime) = dir_mtime_nanos(&path)
+                {
+                    dir_mtimes.push((path.clone(), mtime));
+                }
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if name.starts_with('.') {
                     continue;
                 }
-                let path = entry.path().to_path_buf();
                 if dedup_needed && !seen.insert(path.clone()) {
                     continue;
                 }
                 results.push(FileEntry {
                     name,
                     parent_display: display_parent(&path, home.as_deref()),
-                    is_dir: entry.file_type().is_dir(),
+                    is_dir,
                     path,
                 });
                 progressed = true;
                 break;
             }
             if results.len() >= max_files {
-                return results;
+                return (results, dir_mtimes);
             }
         }
     }
 
-    results
+    (results, dir_mtimes)
 }
 
 /// Open a file or directory with the operating system's default application.
@@ -239,5 +362,108 @@ mod tests {
         let indexed = index_files(std::slice::from_ref(&root), 3);
         let _ = fs::remove_dir_all(&root);
         assert_eq!(indexed.len(), 3);
+    }
+
+    /// Build an isolated fixture returning `(base, root, cache_path)`. The cache
+    /// lives outside the indexed root so writing it never perturbs the root's
+    /// mtime.
+    fn cache_fixture(label: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!(
+            "fletch-files-cache-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        let root = base.join("root");
+        let cache_path = base.join("file-index.json");
+        fs::create_dir_all(root.join("notes")).expect("create root");
+        fs::write(root.join("notes/todo.md"), "hello").expect("write todo");
+        (base, root, cache_path)
+    }
+
+    fn read_cache_json(cache_path: &Path) -> serde_json::Value {
+        let raw = fs::read(cache_path).expect("read cache");
+        serde_json::from_slice(&raw).expect("parse cache")
+    }
+
+    #[test]
+    fn cached_index_is_written_and_reused_on_second_call() {
+        let (base, root, cache_path) = cache_fixture("hit");
+        let roots = [root.clone()];
+
+        let first = index_files_cached(&cache_path, &roots, 100);
+        assert!(cache_path.is_file(), "first call must write the cache");
+        let names: Vec<&str> = first.iter().map(|e| e.name.as_str()).collect();
+        assert!(names.contains(&"notes"));
+        assert!(names.contains(&"todo.md"));
+
+        let cache = read_cache_json(&cache_path);
+        assert_eq!(cache["version"], serde_json::json!(1));
+        let dir_mtimes = cache["dir_mtimes"].as_array().expect("dir mtimes");
+        assert!(!dir_mtimes.is_empty());
+        let cached_entries: Vec<FileEntry> =
+            serde_json::from_value(cache["entries"].clone()).expect("decode cached entries");
+        assert_eq!(cached_entries, first);
+
+        // Overwrite the cached entries with a sentinel while leaving every
+        // recorded mtime untouched (the tree itself was not modified). A second
+        // call that returns the sentinel proves the walk was skipped entirely.
+        let sentinel = FileEntry {
+            name: "sentinel.txt".to_string(),
+            path: root.join("sentinel.txt"),
+            parent_display: "~".to_string(),
+            is_dir: false,
+        };
+        let mut tampered = cache;
+        let sentinel_entries = vec![sentinel.clone()];
+        tampered["entries"] = serde_json::to_value(sentinel_entries).expect("encode");
+        let bytes = serde_json::to_vec(&tampered).expect("encode cache");
+        fs::write(&cache_path, bytes).expect("write tampered cache");
+
+        let second = index_files_cached(&cache_path, &roots, 100);
+        assert_eq!(second, vec![sentinel]);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stale_cache_is_invalidated_and_new_files_are_picked_up() {
+        let (base, root, cache_path) = cache_fixture("stale");
+        let roots = [root.clone()];
+
+        let first = index_files_cached(&cache_path, &roots, 100);
+        assert!(!first.iter().any(|e| e.name == "fresh.txt"));
+
+        // Force the recorded directory timestamps into the past so the cache is
+        // stale regardless of the filesystem's mtime granularity, then add a
+        // file that only a fresh walk can see.
+        let mut cache = read_cache_json(&cache_path);
+        let pairs = cache["dir_mtimes"].as_array_mut().expect("dir mtimes");
+        for pair in pairs.iter_mut() {
+            let mtime = pair[1].as_u64().expect("mtime");
+            pair[1] = serde_json::json!(mtime.saturating_sub(1_000_000_000));
+        }
+        let bytes = serde_json::to_vec(&cache).expect("encode cache");
+        fs::write(&cache_path, bytes).expect("write stale cache");
+        fs::write(root.join("fresh.txt"), "new").expect("write fresh file");
+
+        let second = index_files_cached(&cache_path, &roots, 100);
+        let names: Vec<&str> = second.iter().map(|e| e.name.as_str()).collect();
+        assert!(names.contains(&"fresh.txt"));
+        assert!(names.contains(&"todo.md"));
+
+        // The refreshed cache must now be valid again: it stores the real
+        // directory mtimes and the entries of the fresh walk, so the very next
+        // call is served from disk.
+        let refreshed = read_cache_json(&cache_path);
+        let cached_entries: Vec<FileEntry> =
+            serde_json::from_value(refreshed["entries"].clone()).expect("decode cached entries");
+        assert_eq!(cached_entries, second);
+        let third = index_files_cached(&cache_path, &roots, 100);
+        assert_eq!(third, second);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

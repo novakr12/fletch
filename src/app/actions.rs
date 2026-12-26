@@ -118,9 +118,11 @@ impl App {
         let max_files = self.config.max_indexed_files;
         Task::perform(
             async move {
-                tokio::task::spawn_blocking(move || files::index_files(&roots, max_files))
-                    .await
-                    .unwrap_or_default()
+                tokio::task::spawn_blocking(move || {
+                    files::index_files_cached(&files::file_index_cache_path(), &roots, max_files)
+                })
+                .await
+                .unwrap_or_default()
             },
             Message::FilesLoaded,
         )

@@ -197,6 +197,16 @@ fn build_clipboard_stream() -> impl Stream<Item = Message> + use<> {
                 tokio::time::sleep(WATCH_RESTART_PAUSE).await;
             }
         }
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(mut rx) = clipboard::spawn_windows_clipboard_watcher() {
+                while rx.recv().await.is_some() {
+                    if tx.send(Message::ClipboardPollTick).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
         let mut interval = tokio::time::interval(Duration::from_millis(1_200));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {

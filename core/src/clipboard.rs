@@ -474,6 +474,131 @@ pub fn spawn_wayland_watcher() -> Option<tokio::process::Child> {
     cmd.spawn().ok()
 }
 
+/// Sender used by the Windows clipboard-listener window procedure to wake the
+/// async stream. `None` until a listener thread has been started.
+#[cfg(target_os = "windows")]
+static WIN_CLIP_TX: Mutex<Option<tokio::sync::mpsc::UnboundedSender<()>>> = Mutex::new(None);
+
+/// Event-driven clipboard listener for Windows.
+///
+/// Spawns a dedicated thread that registers a message-only window with
+/// `AddClipboardFormatListener` and forwards every `WM_CLIPBOARDUPDATE` through
+/// the returned channel, so no polling is needed. Returns `None` when the
+/// listener cannot be set up (or its thread fails to start) so the caller can
+/// fall back to polling. The thread tears its window down and exits once the
+/// receiver is dropped.
+#[cfg(target_os = "windows")]
+pub fn spawn_windows_clipboard_watcher() -> Option<tokio::sync::mpsc::UnboundedReceiver<()>> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::mpsc::SyncSender;
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::DataExchange::{
+        AddClipboardFormatListener, RemoveClipboardFormatListener,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+        HWND_MESSAGE, MSG, PostQuitMessage, RegisterClassW, TranslateMessage, WINDOW_EX_STYLE,
+        WINDOW_STYLE, WM_CLIPBOARDUPDATE, WNDCLASSW,
+    };
+    use windows::core::PCWSTR;
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_CLIPBOARDUPDATE {
+            let delivered = {
+                let slot = WIN_CLIP_TX.lock().unwrap_or_else(|e| e.into_inner());
+                slot.as_ref().is_some_and(|tx| tx.send(()).is_ok())
+            };
+            if !delivered {
+                // Nobody is listening any more: tear the window down so the
+                // message loop below exits and the thread ends.
+                unsafe {
+                    let _ = RemoveClipboardFormatListener(hwnd);
+                    let _ = DestroyWindow(hwnd);
+                    PostQuitMessage(0);
+                }
+            }
+            return LRESULT(0);
+        }
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    /// Create the message-only window, then pump messages until it is
+    /// destroyed. Reports startup success (or failure) through `ready_tx`.
+    fn clip_pump(class_name: Vec<u16>, ready_tx: SyncSender<bool>) {
+        unsafe {
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(wnd_proc),
+                lpszClassName: PCWSTR(class_name.as_ptr()),
+                ..Default::default()
+            };
+            if RegisterClassW(&wc) == 0 {
+                let _ = ready_tx.send(false);
+                return;
+            }
+            let created = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR::null(),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            );
+            let Ok(hwnd) = created else {
+                let _ = ready_tx.send(false);
+                return;
+            };
+            if AddClipboardFormatListener(hwnd).is_err() {
+                let _ = DestroyWindow(hwnd);
+                let _ = ready_tx.send(false);
+                return;
+            }
+            let _ = ready_tx.send(true);
+
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                let _ = TranslateMessage(&msg);
+                let _ = DispatchMessageW(&msg);
+            }
+            let _ = RemoveClipboardFormatListener(hwnd);
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    static CLASS_SEQ: AtomicU32 = AtomicU32::new(0);
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    {
+        let mut slot = WIN_CLIP_TX.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(tx);
+    }
+
+    // A unique class name keeps restarts working even if a previous listener
+    // thread is still winding down.
+    let seq = CLASS_SEQ.fetch_add(1, Ordering::Relaxed);
+    let class_name: Vec<u16> = format!("FletchClip{seq}\0").encode_utf16().collect();
+    let spawned = std::thread::Builder::new()
+        .name("fletch-clipboard-watcher".to_string())
+        .spawn(move || clip_pump(class_name, ready_tx));
+
+    if spawned.is_err() || !ready_rx.recv().unwrap_or(false) {
+        let mut slot = WIN_CLIP_TX.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = None;
+        return None;
+    }
+    Some(rx)
+}
+
 #[cfg(target_os = "linux")]
 fn run_wl_paste_capped(args: &[&str], limit: usize) -> Option<Vec<u8>> {
     let mut cmd = Command::new("wl-paste");
