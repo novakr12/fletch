@@ -44,10 +44,6 @@ impl FrecencyStore {
         }
     }
 
-    pub fn save(&self) -> io::Result<()> {
-        self.save_to(&frecency_path())
-    }
-
     pub fn save_to(&self, path: &Path) -> io::Result<()> {
         let json = serde_json::to_vec(self).map_err(io::Error::other)?;
         write_file_atomic(path, &json)

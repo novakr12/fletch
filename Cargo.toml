@@ -4,7 +4,7 @@ resolver = "3"
 
 [package]
 name = "fletch"
-version = "0.1.13"
+version = "0.1.14"
 edition = "2024"
 description = "Lightweight native command palette, app launcher, clipboard hub, and script runner"
 license = "AGPL-3.0-or-later"
@@ -26,6 +26,10 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 fletch-core = { path = "core" }
 resvg = { version = "0.48", default-features = false, features = ["svgz"] }
 tokio = { version = "1", features = ["io-util", "process", "rt-multi-thread", "signal", "sync", "time"] }
+
+[dev-dependencies]
+iced_test = "0.14"
+tokio = { version = "1", features = ["macros"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = { version = "0.3", default-features = false, features = ["tokio"] }

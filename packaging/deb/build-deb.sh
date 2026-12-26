@@ -78,7 +78,7 @@ Architecture: ${arch}
 Maintainer: novakr12 <novakr12@users.noreply.github.com>
 Homepage: https://github.com/novakr12/fletch
 Installed-Size: ${installed_size}
-Depends: libc6, libgcc-s1, hicolor-icon-theme
+Depends: libc6, libgcc-s1, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, hicolor-icon-theme
 Recommends: wl-clipboard, xdg-utils, curl
 Description: Fast command palette, launcher, clipboard hub, and script runner
  Lightweight native Rust command palette rendered on the CPU with iced and

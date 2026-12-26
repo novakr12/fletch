@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           fletch
-Version:        0.1.13
+Version:        0.1.14
 Release:        1%{?dist}
 Summary:        Fast command palette, app launcher, clipboard hub, and script runner
 
@@ -21,6 +21,13 @@ BuildRequires:  systemd-rpm-macros
 BuildRequires:  zstd
 
 Requires:       hicolor-icon-theme
+Requires:       libX11
+Requires:       libX11-xcb
+Requires:       libXcursor
+Requires:       libXi
+Requires:       libxkbcommon
+Requires:       libxkbcommon-x11
+Requires:       libwayland-client
 Recommends:     wl-clipboard
 Recommends:     xdg-utils
 Recommends:     curl
@@ -76,6 +83,10 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Fletch.svg
 
 %changelog
+* Sat Dec 26 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.14-1
+- The highlighted item stays highlighted when results reload or something new is copied, so Enter and Delete act on the right one
+- Packages now list every window library the app needs, so it also starts on a minimal system
+
 * Fri Dec 25 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.13-1
 - Show a notification when a script needs your input while Fletch is hidden
 

@@ -528,11 +528,8 @@ impl App {
         self.apps_fingerprint = fp;
         self.apps = apps;
         self.icon_cache.clear_failed();
-        self.recompute_search();
-        Task::batch([
-            self.ensure_visible_icons(),
-            self.sync_selection_target(true),
-        ])
+        let snap = self.refresh_results();
+        Task::batch([self.ensure_visible_icons(), snap])
     }
 
     pub(super) fn on_clipboard_poll_tick(&mut self) -> Task<Message> {
@@ -558,6 +555,12 @@ impl App {
     pub(super) fn on_clipboard_polled(&mut self, polled: PolledClipboard) -> Task<Message> {
         self.clipboard_poll_busy = false;
         let max_items = self.config.max_clipboard_items;
+        let selected = self
+            .cached_clipboard_indices
+            .get(self.selected_index)
+            .filter(|_| self.mode == PaletteMode::Clipboard && self.selected_index > 0)
+            .and_then(|&i| self.clipboard.items.get(i))
+            .map(|item| item.id.clone());
         let changed = match polled {
             PolledClipboard::Unchanged => false,
             PolledClipboard::Text(t) => {
@@ -587,6 +590,13 @@ impl App {
             self.save_clipboard();
             self.recompute_clipboard_filter();
             if self.mode == PaletteMode::Clipboard {
+                if let Some(index) = selected.and_then(|id| {
+                    self.cached_clipboard_indices
+                        .iter()
+                        .position(|&i| self.clipboard.items[i].id == id)
+                }) {
+                    self.selected_index = index;
+                }
                 tasks.extend([
                     self.sync_selection_target(false),
                     self.ensure_clipboard_thumbnails(),

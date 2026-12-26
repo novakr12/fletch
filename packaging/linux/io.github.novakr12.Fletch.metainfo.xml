@@ -24,6 +24,14 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.1.14" date="2026-12-26">
+      <description>
+        <ul>
+          <li>The highlighted item stays highlighted when results reload or something new is copied, so Enter and Delete act on the right one.</li>
+          <li>Packages now list every window library the app needs, so it also starts on a minimal system.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.13" date="2026-12-25">
       <description>
         <ul>

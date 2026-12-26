@@ -1,14 +1,12 @@
 use super::model::{PaletteMode, SearchItem};
-use super::{
-    App, ExternalEvent, MAX_CACHED_CLIP_THUMBS, MAX_SCRIPT_LOG_LINES, Message, ScriptRunState,
-};
+use super::{App, ExternalEvent, MAX_CACHED_CLIP_THUMBS, Message, ScriptRunState};
 use crate::icons;
 use crate::keybinds::ParsedKeybinds;
 use fletch_core::apps;
 use fletch_core::bangs;
 use fletch_core::clipboard::{self, ClipboardKind};
 use fletch_core::files;
-use fletch_core::scripts::{self, ScriptCommand, ScriptEvent, ScriptMode, TerminalBuffer};
+use fletch_core::scripts::{self, ScriptCommand, ScriptEvent, ScriptMode};
 use fletch_core::system::{self, SystemActionKind};
 use fletch_core::windows;
 use iced::Task;
@@ -261,10 +259,11 @@ impl App {
     pub(super) fn record_use(&mut self, id: &str) {
         self.frecency.record(id);
         let snap = self.frecency.clone();
+        let path = self.frecency_path.clone();
         let lock = frecency_save_lock();
         tokio::spawn(async move {
             let _guard = lock.lock().await;
-            let _ = tokio::task::spawn_blocking(move || snap.save()).await;
+            let _ = tokio::task::spawn_blocking(move || snap.save_to(&path)).await;
         });
     }
 
@@ -308,10 +307,11 @@ impl App {
 
     pub(super) fn save_clipboard(&self) {
         let snap = self.clipboard.clone();
+        let path = self.clipboard_path.clone();
         let lock = clipboard_save_lock();
         tokio::spawn(async move {
             let _guard = lock.lock().await;
-            let _ = tokio::task::spawn_blocking(move || snap.save()).await;
+            let _ = tokio::task::spawn_blocking(move || snap.save_to(&path)).await;
         });
     }
 
@@ -602,28 +602,13 @@ impl App {
                         }
                     }
                 });
-                self.script_run = Some(ScriptRunState {
+                self.script_run = Some(ScriptRunState::started(
                     run_id,
-                    title: script.title,
-                    terminal: TerminalBuffer::new(MAX_SCRIPT_LOG_LINES),
-                    running: true,
+                    script.title,
                     interactive,
-                    input: String::new(),
-                    mask_input: false,
-                    input_hidden: false,
-                    stdin: stream.stdin,
-                    success: None,
-                    error: None,
-                    cancel: Some(stream.cancel),
-                    follow_output: true,
-                    has_unseen_output: false,
-                    log_offset_y: 0.0,
-                    log_max_scroll: 0.0,
-                    log_snap_pending: true,
-                    expanded: true,
-                    activity: 0,
-                    reminder: None,
-                });
+                    stream.stdin,
+                    stream.cancel,
+                ));
                 self.mode = PaletteMode::Search;
                 self.reset_scroll_state();
                 let snap = self.sync_selection_target(true);
