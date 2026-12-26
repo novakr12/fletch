@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           fletch
-Version:        0.1.14
+Version:        0.1.15
 Release:        1%{?dist}
 Summary:        Fast command palette, app launcher, clipboard hub, and script runner
 
@@ -83,6 +83,11 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Fletch.svg
 
 %changelog
+* Sat Dec 26 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.15-1
+- Restart, Shut Down and Log Out need a second Enter, so one wrong key no longer ends your session
+- Clear Unpinned asks first and shows how many items it will delete
+- A search with no match no longer says that your clipboard history or scripts are empty
+
 * Sat Dec 26 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.14-1
 - The highlighted item stays highlighted when results reload or something new is copied, so Enter and Delete act on the right one
 - Packages now list every window library the app needs, so it also starts on a minimal system

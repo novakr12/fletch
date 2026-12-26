@@ -4,9 +4,9 @@ use fletch_core::files::FileEntry;
 use fletch_core::frecency::FrecencyStore;
 use fletch_core::fuzzy;
 use fletch_core::scripts::{ScriptCommand, ScriptMode, default_timeout_secs};
-use fletch_core::system::SystemCommand;
+use fletch_core::system::{SystemActionKind, SystemCommand};
 use fletch_core::windows::WindowEntry;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Instant;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -515,16 +515,23 @@ pub fn rank_results(
         .collect()
 }
 
-pub(super) fn delete_confirmed(
-    pending: &mut Option<(PathBuf, Instant)>,
-    path: &Path,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Confirm {
+    DeleteScript(PathBuf),
+    System(SystemActionKind),
+    ClearUnpinned,
+}
+
+pub(super) fn confirmed(
+    pending: &mut Option<(Confirm, Instant)>,
+    action: Confirm,
     now: Instant,
 ) -> bool {
     let confirmed = pending.take().is_some_and(|(asked, at)| {
-        asked == path && now.duration_since(at).as_secs() < super::TOAST_TTL_SECS
+        asked == action && now.duration_since(at).as_secs() < super::TOAST_TTL_SECS
     });
     if !confirmed {
-        *pending = Some((path.to_path_buf(), now));
+        *pending = Some((action, now));
     }
     confirmed
 }
@@ -745,16 +752,17 @@ mod tests {
 
     #[test]
     fn deleting_a_script_needs_a_second_press_on_the_same_script() {
-        let (one, two) = (Path::new("one.sh"), Path::new("two.sh"));
+        let one = || Confirm::DeleteScript(PathBuf::from("one.sh"));
+        let two = || Confirm::DeleteScript(PathBuf::from("two.sh"));
         let start = Instant::now();
         let later = start + std::time::Duration::from_secs(10);
         let mut pending = None;
 
-        assert!(!delete_confirmed(&mut pending, one, start));
-        assert!(!delete_confirmed(&mut pending, two, start));
-        assert!(delete_confirmed(&mut pending, two, start));
-        assert!(!delete_confirmed(&mut pending, two, start));
-        assert!(!delete_confirmed(&mut pending, two, later));
+        assert!(!confirmed(&mut pending, one(), start));
+        assert!(!confirmed(&mut pending, two(), start));
+        assert!(confirmed(&mut pending, two(), start));
+        assert!(!confirmed(&mut pending, two(), start));
+        assert!(!confirmed(&mut pending, two(), later));
     }
 
     #[test]

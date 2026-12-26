@@ -1,4 +1,4 @@
-use super::model::{PaletteMode, SearchItem};
+use super::model::{Confirm, PaletteMode, SearchItem, confirmed};
 use super::{App, ExternalEvent, MAX_CACHED_CLIP_THUMBS, Message, ScriptRunState};
 use crate::icons;
 use crate::keybinds::ParsedKeybinds;
@@ -360,6 +360,23 @@ impl App {
         let Some(ranked) = self.cached_results.get(idx).cloned() else {
             return Task::none();
         };
+        if let SearchItem::System(cmd) = &ranked.item
+            && matches!(
+                cmd.action,
+                SystemActionKind::Reboot | SystemActionKind::Shutdown | SystemActionKind::Logout
+            )
+            && !confirmed(
+                &mut self.pending_confirm,
+                Confirm::System(cmd.action),
+                Instant::now(),
+            )
+        {
+            let text = format!("Press Enter again to {}", cmd.name.to_lowercase());
+            self.set_toast(text, true);
+            self.selected_index = idx + usize::from(self.has_instant_card());
+            return self.sync_selection_target(false);
+        }
+        self.pending_confirm = None;
         if let Some(frec_id) = ranked.item.frecency_id() {
             self.record_use(&frec_id);
         }

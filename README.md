@@ -39,7 +39,7 @@ Run `fletch --help` for all CLI flags (`--toggle`, `--show`, `--clipboard`, `--a
 | Keys | Action |
 | --- | --- |
 | `↑` / `↓`, `Ctrl+J` / `Ctrl+K` | Move selection |
-| `Enter` | Open / copy selected item |
+| `Enter` | Open / copy selected item (press twice to restart, shut down or log out) |
 | `Tab` | Cycle filter (`All` / `Apps` / `Windows` / `Files` / `Scripts`) |
 | `Alt+V` / `Alt+1`–`9` | Toggle clipboard / quick-copy entry |
 | `Ctrl+Enter` | Pin clipboard item / reveal file |

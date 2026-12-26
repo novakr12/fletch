@@ -123,11 +123,11 @@ pub(super) fn view_search_body(app: &App, palette: Palette) -> Element<'_, Messa
 
     if app.cached_results.is_empty() && !has_instant {
         let (title, hint) = match app.filter {
-            SearchFilter::Windows => (
+            SearchFilter::Windows if app.windows.is_empty() => (
                 "No open windows found",
                 "Lists open windows so you can jump straight to any app or workspace.",
             ),
-            SearchFilter::Scripts => (
+            SearchFilter::Scripts if app.scripts.is_empty() => (
                 "No custom scripts yet",
                 "Click + Add Script, run `fletch --add-script`, or drop any .sh/.py/.js file in ~/.config/fletch/scripts/",
             ),

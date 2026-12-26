@@ -30,7 +30,7 @@ pub(super) fn view_clipboard_body(app: &App, palette: Palette) -> Element<'_, Me
     let indices = &app.cached_clipboard_indices;
     let toolbar = container(
         row![
-            text(format!("{} items saved", indices.len()))
+            text(format!("{} items saved", app.clipboard.items.len()))
                 .size(12)
                 .color(palette.muted)
                 .width(Fill),
@@ -44,16 +44,20 @@ pub(super) fn view_clipboard_body(app: &App, palette: Palette) -> Element<'_, Me
     .padding(Padding::from([8, 16]));
 
     if indices.is_empty() {
+        let (title, hint) = if app.clipboard.items.is_empty() {
+            (
+                "Clipboard history is empty",
+                "Copy text or images and they will appear here automatically.",
+            )
+        } else {
+            ("No matching results", "Try a different search.")
+        };
         return column![
             toolbar,
             container(
                 column![
-                    text("Clipboard history is empty")
-                        .size(14)
-                        .color(palette.text),
-                    text("Copy text or images and they will appear here automatically.")
-                        .size(12)
-                        .color(palette.muted),
+                    text(title).size(14).color(palette.text),
+                    text(hint).size(12).color(palette.muted),
                 ]
                 .spacing(4)
                 .align_x(Alignment::Center),

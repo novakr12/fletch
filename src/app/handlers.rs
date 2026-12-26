@@ -208,6 +208,7 @@ impl App {
 
     pub(super) fn on_query_changed(&mut self, new_query: String) -> Task<Message> {
         self.hovered_script_row = None;
+        self.pending_confirm = None;
         if self.mode == PaletteMode::Search
             && let Some(rest) = new_query.strip_prefix("cb ")
         {
@@ -243,6 +244,7 @@ impl App {
         self.mode = PaletteMode::Search;
         let shrink = self.set_script_log_expanded(false);
         self.filter = filter;
+        self.pending_confirm = None;
         self.selected_index = 0;
         self.hovered_script_row = None;
         self.reset_scroll_state();
@@ -363,6 +365,23 @@ impl App {
     }
 
     pub(super) fn on_clipboard_clear_unpinned(&mut self) -> Task<Message> {
+        let count = self.clipboard.items.iter().filter(|i| !i.pinned).count();
+        if count == 0 {
+            self.set_toast("Nothing to clear", false);
+            return Task::none();
+        }
+        if !confirmed(
+            &mut self.pending_confirm,
+            Confirm::ClearUnpinned,
+            Instant::now(),
+        ) {
+            let noun = if count == 1 { "item" } else { "items" };
+            self.set_toast(
+                format!("Click again to delete {count} unpinned {noun}"),
+                true,
+            );
+            return Task::none();
+        }
         self.clipboard.clear_unpinned();
         self.selected_index = 0;
         self.clip_preview = None;
