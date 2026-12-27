@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::future::poll_fn;
 use std::pin::pin;
 use tokio::sync::oneshot;
+use zbus::Variant;
 use zbus::export::futures_core::Stream;
-use zbus::zvariant::Value;
 
 const NAME: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
@@ -25,7 +25,7 @@ async fn ask(
     let proxy = zbus::Proxy::new(bus, NAME, PATH, NAME).await?;
     let mut signals = pin!(proxy.receive_all_signals().await?);
     let actions = ["default", "Open"];
-    let hints = HashMap::from([("desktop-entry", Value::from(APP_ID))]);
+    let hints = HashMap::from([("desktop-entry", Variant::from(APP_ID))]);
     let request = (
         "Fletch",
         0u32,
@@ -91,7 +91,7 @@ mod tests {
             title: String,
             body: String,
             _actions: Vec<String>,
-            _hints: HashMap<String, zbus::zvariant::OwnedValue>,
+            _hints: HashMap<String, zbus::OwnedVariant>,
             _timeout: i32,
             #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
         ) -> u32 {
@@ -124,13 +124,11 @@ mod tests {
 
     async fn run(clicks: bool, answer: bool) -> (bool, Vec<String>) {
         let (seen, mut log) = mpsc::unbounded_channel();
-        let (ours, theirs) = tokio::net::UnixStream::pair().expect("socket pair");
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().expect("socket pair");
         let desktop = zbus::connection::Builder::unix_stream(theirs)
             .server(zbus::Guid::generate())
-            .expect("server")
             .p2p()
             .serve_at(PATH, FakeDesktop { clicks, seen })
-            .expect("serve")
             .build();
         let client = zbus::connection::Builder::unix_stream(ours).p2p().build();
         let (desktop, client) = tokio::try_join!(desktop, client).expect("connect");

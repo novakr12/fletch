@@ -628,7 +628,7 @@ impl App {
             Subscription::run(build_clipboard_stream),
             window::close_requests().map(Message::CloseRequested),
             window::close_events().map(Message::WindowClosed),
-            iced::system::theme_changes().map(Message::SystemThemeChanged),
+            crate::appearance::theme_changes().map(Message::SystemThemeChanged),
             iced::event::listen_with(unhandled_key),
             window::events().filter_map(|(id, ev)| match ev {
                 window::Event::Unfocused => Some(Message::WindowUnfocused(id)),

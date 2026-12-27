@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+pub mod appearance;
 pub mod apps;
 pub mod bangs;
 pub mod calc;

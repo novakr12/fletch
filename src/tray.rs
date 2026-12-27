@@ -46,7 +46,7 @@ pub fn start(tx: UnboundedSender<TrayEvent>) {
             }
         }
 
-        fn activate(&mut self, _x: i32, _y: i32) {
+        fn activate(&mut self, _x: i32, _y: i32, _xdg_token: Option<String>) {
             self.send(TrayEvent::Toggle);
         }
 
@@ -54,32 +54,32 @@ pub fn start(tx: UnboundedSender<TrayEvent>) {
             vec![
                 StandardItem {
                     label: "Toggle Fletch".to_string(),
-                    activate: Box::new(|this: &mut Self| this.send(TrayEvent::Toggle)),
+                    activate: Box::new(|this: &mut Self, _| this.send(TrayEvent::Toggle)),
                     ..Default::default()
                 }
                 .into(),
                 StandardItem {
                     label: "Clipboard History".to_string(),
-                    activate: Box::new(|this: &mut Self| this.send(TrayEvent::OpenClipboard)),
+                    activate: Box::new(|this: &mut Self, _| this.send(TrayEvent::OpenClipboard)),
                     ..Default::default()
                 }
                 .into(),
                 StandardItem {
                     label: "Settings".to_string(),
-                    activate: Box::new(|this: &mut Self| this.send(TrayEvent::OpenSettings)),
+                    activate: Box::new(|this: &mut Self, _| this.send(TrayEvent::OpenSettings)),
                     ..Default::default()
                 }
                 .into(),
                 StandardItem {
                     label: "Reload Index".to_string(),
-                    activate: Box::new(|this: &mut Self| this.send(TrayEvent::ReloadIndex)),
+                    activate: Box::new(|this: &mut Self, _| this.send(TrayEvent::ReloadIndex)),
                     ..Default::default()
                 }
                 .into(),
                 MenuItem::Separator,
                 StandardItem {
                     label: "Quit".to_string(),
-                    activate: Box::new(|this: &mut Self| this.send(TrayEvent::Quit)),
+                    activate: Box::new(|this: &mut Self, _| this.send(TrayEvent::Quit)),
                     ..Default::default()
                 }
                 .into(),

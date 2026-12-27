@@ -158,11 +158,8 @@ pub async fn query_active_media() -> Option<MediaInfo> {
         let conn = session_bus().await.ok()?;
         let dbus: zbus::Proxy<'_> = zbus::proxy::Builder::new(&conn)
             .destination("org.freedesktop.DBus")
-            .ok()?
             .path("/org/freedesktop/DBus")
-            .ok()?
             .interface("org.freedesktop.DBus")
-            .ok()?
             .cache_properties(zbus::proxy::CacheProperties::No)
             .build()
             .await
@@ -174,14 +171,10 @@ pub async fn query_active_media() -> Option<MediaInfo> {
             .into_iter()
             .filter(|n| n.starts_with("org.mpris.MediaPlayer2."))
         {
-            let Ok(player_builder) = zbus::proxy::Builder::<zbus::Proxy<'_>>::new(&conn)
+            let Ok(player) = zbus::proxy::Builder::<zbus::Proxy<'_>>::new(&conn)
                 .destination(name.as_str())
-                .and_then(|b| b.path("/org/mpris/MediaPlayer2"))
-                .and_then(|b| b.interface("org.mpris.MediaPlayer2.Player"))
-            else {
-                continue;
-            };
-            let Ok(player) = player_builder
+                .path("/org/mpris/MediaPlayer2")
+                .interface("org.mpris.MediaPlayer2.Player")
                 .cache_properties(zbus::proxy::CacheProperties::No)
                 .build()
                 .await
@@ -193,19 +186,19 @@ pub async fn query_active_media() -> Option<MediaInfo> {
                 .await
                 .unwrap_or_default();
             let playing = status == "Playing";
-            let metadata: std::collections::HashMap<String, zbus::zvariant::OwnedValue> =
+            let metadata: std::collections::HashMap<String, zbus::OwnedVariant> =
                 player.get_property("Metadata").await.unwrap_or_default();
 
             let title = metadata
                 .get("xesam:title")
-                .and_then(|v| v.downcast_ref::<zbus::zvariant::Str>().ok())
+                .and_then(|v| v.downcast_ref::<zbus::Str>().ok())
                 .map(|s| s.to_string())
                 .unwrap_or_default();
             let artist = metadata
                 .get("xesam:artist")
-                .and_then(|v| v.downcast_ref::<zbus::zvariant::Array>().ok())
+                .and_then(|v| v.downcast_ref::<zbus::Array>().ok())
                 .and_then(|arr| {
-                    arr.get::<zbus::zvariant::Str>(0)
+                    arr.get::<zbus::Str>(0)
                         .ok()
                         .flatten()
                         .map(|s| s.to_string())
@@ -268,11 +261,8 @@ pub async fn control_media(action: SystemActionKind) -> io::Result<()> {
         let conn = session_bus().await?;
         let proxy: zbus::Proxy<'_> = zbus::proxy::Builder::new(&conn)
             .destination(target.bus_name.as_str())
-            .map_err(io::Error::other)?
             .path("/org/mpris/MediaPlayer2")
-            .map_err(io::Error::other)?
             .interface("org.mpris.MediaPlayer2.Player")
-            .map_err(io::Error::other)?
             .cache_properties(zbus::proxy::CacheProperties::No)
             .build()
             .await

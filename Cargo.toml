@@ -16,7 +16,6 @@ iced = { version = "0.14", default-features = false, features = [
     "advanced",
     "crisp",
     "image-without-codecs",
-    "linux-theme-detection",
     "tiny-skia",
     "tokio",
     "wayland",
@@ -32,7 +31,7 @@ iced_test = "0.14"
 tokio = { version = "1", features = ["macros"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ksni = { version = "0.3", default-features = false, features = ["tokio"] }
+ksni = { version = "0.4", default-features = false, features = ["tokio"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 muda = { version = "0.22", default-features = false }
