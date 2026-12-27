@@ -1,4 +1,4 @@
-use super::{SlidingListLayout, monogram_icon, rule, sliding_list};
+use super::{SlidingListLayout, monogram_icon, rule, sliding_list, smooth_scroll};
 use crate::app::{App, CLIP_ROW_HEIGHT, Message, ROW_GAP};
 use crate::theme::{self, Palette};
 use fletch_core::clipboard::{ClipboardItem, ClipboardKind};
@@ -6,6 +6,8 @@ use iced::widget::text::Wrapping;
 use iced::widget::{Column, button, column, container, image, row, scrollable, space, text};
 use iced::{Alignment, Color, ContentFit, Element, Fill, FillPortion, Padding};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+const PREVIEW_BLOCK_BYTES: usize = 2048;
 
 fn format_relative_age(created_at: u64) -> String {
     let now = SystemTime::now()
@@ -24,6 +26,29 @@ fn format_relative_age(created_at: u64) -> String {
     } else {
         format!("{}d ago", secs / 86_400)
     }
+}
+
+fn text_blocks(content: &str) -> impl Iterator<Item = &str> {
+    let mut rest = Some(content);
+    std::iter::from_fn(move || {
+        let text = rest?;
+        if text.len() <= PREVIEW_BLOCK_BYTES {
+            return rest.take();
+        }
+        let window = &text[..text.floor_char_boundary(PREVIEW_BLOCK_BYTES)];
+        let (block, after) = match window.rfind('\n').filter(|&at| at > 0) {
+            Some(at) => (text[..at].strip_suffix('\r').unwrap_or(&text[..at]), at + 1),
+            None => {
+                let at = window
+                    .rfind(char::is_whitespace)
+                    .filter(|&at| at > 0)
+                    .unwrap_or(window.len());
+                (&text[..at], at)
+            }
+        };
+        rest = Some(&text[after..]);
+        Some(block)
+    })
 }
 
 pub(super) fn view_clipboard_body(app: &App, palette: Palette) -> Element<'_, Message> {
@@ -249,15 +274,19 @@ fn view_clipboard_preview<'a>(
                     .into()
             }
         }
-        ClipboardKind::Text => scrollable(
-            container(text(&item.content).size(12).color(palette.text))
+        ClipboardKind::Text => smooth_scroll(
+            scrollable(
+                Column::with_children(
+                    text_blocks(&item.content)
+                        .map(|block| text(block).size(12).color(palette.text).into()),
+                )
                 .padding(10)
                 .width(Fill),
-        )
-        .height(Fill)
-        .width(Fill)
-        .style(theme::subtle_scrollable(palette))
-        .into(),
+            )
+            .height(Fill)
+            .width(Fill)
+            .style(theme::subtle_scrollable(palette)),
+        ),
     };
 
     let stats = match item.kind {
@@ -311,4 +340,32 @@ fn view_clipboard_preview<'a>(
     .height(Fill)
     .style(theme::preview_panel(palette))
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_text_is_split_into_small_blocks_without_losing_any() {
+        let lines: String = (0..500).map(|i| format!("{i} čaj ☕ line\n")).collect();
+        let blocks: Vec<_> = text_blocks(&lines).collect();
+        assert!(blocks.len() > 2);
+        assert_eq!(blocks.join("\n"), lines);
+
+        let windows = lines.replace('\n', "\r\n");
+        let blocks: Vec<_> = text_blocks(&windows).collect();
+        assert!(blocks.len() > 2);
+        assert_eq!(blocks.join("\r\n"), windows);
+
+        for one_line in ["word ☕ ".repeat(2000), "☕".repeat(5000)] {
+            let text = format!("\n{one_line}");
+            let blocks: Vec<_> = text_blocks(&text).collect();
+            assert!(blocks.iter().all(|b| b.len() <= PREVIEW_BLOCK_BYTES));
+            assert_eq!(blocks.concat(), text);
+        }
+
+        assert_eq!(text_blocks("short\n").collect::<Vec<_>>(), ["short\n"]);
+        assert_eq!(text_blocks("").collect::<Vec<_>>(), [""]);
+    }
 }

@@ -1,5 +1,5 @@
 use iced::advanced::widget::{Operation, Tree, tree};
-use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, renderer};
+use iced::advanced::{Clipboard, Layout, Renderer as _, Shell, Widget, layout, mouse, renderer};
 use iced::keyboard::{self, Key, Modifiers};
 use iced::{Element, Event, Length, Rectangle, Renderer, Size, Theme};
 
@@ -94,9 +94,11 @@ where
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        self.field
-            .as_widget()
-            .draw(tree, renderer, theme, style, layout, cursor, viewport);
+        renderer.with_layer(layout.bounds().expand(1.0), |renderer| {
+            self.field
+                .as_widget()
+                .draw(tree, renderer, theme, style, layout, cursor, viewport);
+        });
     }
 
     fn mouse_interaction(

@@ -3,6 +3,7 @@ mod scripts;
 mod search;
 mod settings;
 mod shortcut_field;
+mod smooth_scroll;
 
 use super::model::{PaletteMode, SearchFilter};
 use super::{App, Message};
@@ -13,6 +14,7 @@ use iced::widget::{
 };
 use iced::{Alignment, Color, Element, Fill, Padding};
 use shortcut_field::shortcut_field;
+use smooth_scroll::smooth_scroll;
 
 pub fn render(app: &App) -> Element<'_, Message> {
     let palette = app.palette();
@@ -127,16 +129,17 @@ pub(super) fn sliding_list<'a>(
         rows.into()
     };
 
-    scrollable(container(stacked).padding(layout.container_pad))
-        .id(scroll_id)
-        .height(Fill)
-        .width(Fill)
-        .on_scroll(|vp| Message::ResultsScrolled {
-            offset_y: vp.absolute_offset().y,
-            viewport_h: vp.bounds().height,
-        })
-        .style(theme::subtle_scrollable(palette))
-        .into()
+    smooth_scroll(
+        scrollable(container(stacked).padding(layout.container_pad))
+            .id(scroll_id)
+            .height(Fill)
+            .width(Fill)
+            .on_scroll(|vp| Message::ResultsScrolled {
+                offset_y: vp.absolute_offset().y,
+                viewport_h: vp.bounds().height,
+            })
+            .style(theme::subtle_scrollable(palette)),
+    )
 }
 
 fn view_header(app: &App, palette: Palette) -> Element<'_, Message> {

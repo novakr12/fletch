@@ -155,7 +155,7 @@ pub fn resolve_theme(mode: ThemeMode, system_dark: bool, accent_hex: &str) -> (T
 
 pub fn window_frame(palette: Palette) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
-        background: Some(Background::Color(palette.surface)),
+        background: None,
         border: Border::default(),
         shadow: Shadow::default(),
         text_color: Some(palette.text),
@@ -581,11 +581,13 @@ mod tests {
     }
 
     #[test]
-    fn window_frame_has_no_shadow_for_tiny_skia() {
+    fn window_frame_adds_no_full_window_painting() {
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
             let (theme, palette) = resolve_theme(mode, true, "#7C5CFF");
             let style = window_frame(palette)(&theme);
             assert_eq!(style.shadow.color.a, 0.0);
+            assert_eq!(style.background, None);
+            assert_eq!(theme.palette().background, palette.surface);
             assert_eq!(style.border.width, 0.0);
         }
     }

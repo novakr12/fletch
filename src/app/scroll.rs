@@ -222,7 +222,7 @@ pub(super) fn reconcile_script_log_scrolled(
     if scrolled_down_to_bottom {
         *follow_output = true;
         *has_unseen_output = false;
-        *snap_pending = true;
+        *snap_pending = dist_from_bottom > LOG_UNFOLLOW_THRESHOLD;
         return true;
     }
 
@@ -444,20 +444,6 @@ mod tests {
 
         // Re-follow by actively scrolling down to bottom (offset 256 -> 260, dist 0).
         assert!(reconcile_script_log_scrolled(
-            &mut follow,
-            &mut unseen,
-            &mut last_offset,
-            &mut last_max_scroll,
-            &mut snap_pending,
-            260.0,
-            140.0,
-            400.0,
-        ));
-        assert!(follow);
-        assert!(snap_pending);
-
-        // One-shot snap settles.
-        assert!(!reconcile_script_log_scrolled(
             &mut follow,
             &mut unseen,
             &mut last_offset,

@@ -1,3 +1,4 @@
+use super::smooth_scroll;
 use crate::app::{App, Message};
 use crate::keybinds::KeybindTarget;
 use crate::theme::{self, ACCENT_PRESETS, Palette};
@@ -293,21 +294,22 @@ pub(super) fn view_settings_body(app: &App, palette: Palette) -> Element<'_, Mes
         .width(Fill)
         .style(theme::preview_panel(palette));
 
-    scrollable(
-        column![
-            theme_row,
-            accent_section,
-            behavior_col,
-            index_row,
-            keybinds_box,
-            info_box,
-            version_row(app, palette),
-        ]
-        .spacing(16)
-        .padding(20),
+    smooth_scroll(
+        scrollable(
+            column![
+                theme_row,
+                accent_section,
+                behavior_col,
+                index_row,
+                keybinds_box,
+                info_box,
+                version_row(app, palette),
+            ]
+            .spacing(16)
+            .padding(20),
+        )
+        .height(Fill)
+        .width(Fill)
+        .style(theme::subtle_scrollable(palette)),
     )
-    .height(Fill)
-    .width(Fill)
-    .style(theme::subtle_scrollable(palette))
-    .into()
 }

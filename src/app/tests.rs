@@ -1,8 +1,8 @@
 use super::*;
 use fletch_core::scripts::ScriptMode;
 use iced::futures::StreamExt;
-use iced::keyboard;
 use iced::window;
+use iced::{keyboard, mouse};
 use iced_test::runtime::{self, Action};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -686,4 +686,67 @@ fn a_toast_that_waits_for_the_window_expires_only_after_it_is_shown() {
     waiting.start_timer();
     assert!(!waiting.has_expired(Instant::now()));
     assert!(waiting.has_expired(later));
+}
+
+fn scroll_offsets(lines: f32, between: Option<iced::Event>) -> Vec<f32> {
+    let mut app = test_app();
+    for i in 0..40 {
+        app.clipboard.push_text(format!("copied text {i}"), 100);
+    }
+    app.mode = PaletteMode::Clipboard;
+    app.recompute_clipboard_filter();
+    let mut ui = iced_test::Simulator::with_size(
+        iced::Settings::default(),
+        (PALETTE_WIDTH, PALETTE_HEIGHT),
+        app.view(window::Id::unique()),
+    );
+    let start = Instant::now();
+    let frame = |ms| {
+        iced::Event::Window(window::Event::RedrawRequested(
+            start + Duration::from_millis(ms),
+        ))
+    };
+    ui.point_at((200.0, 300.0));
+    let delta = mouse::ScrollDelta::Lines { x: 0.0, y: lines };
+    ui.simulate([
+        frame(0),
+        iced::Event::Mouse(mouse::Event::WheelScrolled { delta }),
+    ]);
+    ui.simulate((1..=4).map(|i| frame(i * 16)));
+    ui.simulate(between);
+    ui.simulate((5..=40).map(|i| frame(i * 16)));
+    ui.into_messages()
+        .filter_map(|message| match message {
+            Message::ResultsScrolled { offset_y, .. } if offset_y > 0.0 => Some(offset_y),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_wheel_notch_glides_over_several_frames() {
+    let offsets = scroll_offsets(-1.0, None);
+    assert!(offsets.len() > 5, "{offsets:?}");
+    assert!(offsets.is_sorted());
+    let largest = offsets.windows(2).map(|w| w[1] - w[0]).fold(0.0, f32::max);
+    assert!(offsets[0] < 20.0 && largest < 20.0, "{offsets:?}");
+    assert!((offsets.last().unwrap() - 60.0).abs() < 0.1, "{offsets:?}");
+}
+
+#[test]
+fn small_touchpad_steps_scroll_at_once() {
+    assert_eq!(scroll_offsets(-0.25, None), [15.0]);
+
+    let delta = mouse::ScrollDelta::Lines { x: 0.0, y: -0.5 };
+    let small = iced::Event::Mouse(mouse::Event::WheelScrolled { delta });
+    let end = scroll_offsets(-1.0, Some(small)).last().copied().unwrap();
+    assert!((end - 90.0).abs() < 0.1, "{end}");
+}
+
+#[test]
+fn a_key_press_stops_the_wheel_glide() {
+    let down = iced_test::simulator::press_key(Key::Named(Named::ArrowDown), None);
+    let offsets = scroll_offsets(-1.0, Some(down));
+    assert!(!offsets.is_empty());
+    assert!(*offsets.last().unwrap() < 50.0, "{offsets:?}");
 }

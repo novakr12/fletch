@@ -1,5 +1,6 @@
 use super::rule;
 use super::shortcut_field::shortcut_field;
+use super::smooth_scroll;
 use crate::app::model::{DraftEdit, ScriptDraft};
 use crate::app::{App, Message, ScriptRunState};
 use crate::theme::{self, Palette};
@@ -203,17 +204,18 @@ pub(super) fn view_add_script_body<'a>(
             .on_press(Message::OpenScriptsFolder),
     );
 
-    scrollable(
-        column![title_row, cmd_row, desc_row, mode_row]
-            .push((draft.mode != ScriptMode::TerminalWindow).then_some(timeout_row))
-            .push(actions)
-            .spacing(12)
-            .padding(20),
+    smooth_scroll(
+        scrollable(
+            column![title_row, cmd_row, desc_row, mode_row]
+                .push((draft.mode != ScriptMode::TerminalWindow).then_some(timeout_row))
+                .push(actions)
+                .spacing(12)
+                .padding(20),
+        )
+        .height(Fill)
+        .width(Fill)
+        .style(theme::subtle_scrollable(palette)),
     )
-    .height(Fill)
-    .width(Fill)
-    .style(theme::subtle_scrollable(palette))
-    .into()
 }
 
 pub(super) fn view_script_arg_body<'a>(
