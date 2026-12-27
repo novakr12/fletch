@@ -24,10 +24,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v7
-      - name: Run cargo audit
-        uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: rustsec/actions/cargo-audit-install@main
+      - run: cargo audit
 
   check:
     name: Format, lint, tests and build
