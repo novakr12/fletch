@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           fletch
-Version:        0.1.16
+Version:        0.1.17
 Release:        1%{?dist}
 Summary:        Fast command palette, app launcher, clipboard hub, and script runner
 
@@ -83,6 +83,11 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Fletch.svg
 
 %changelog
+* Sun Dec 27 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.17-1
+- Scrolling with the mouse wheel is smooth, and long clipboard previews scroll without stutter
+- The app follows the light or dark setting of your desktop through the desktop portal, also when you change it while Fletch is running
+- The saved file search index can only be read by your own user account
+
 * Sat Dec 26 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.16-1
 - File search reuses a persistent index refreshed from file modification times, so lookups are much faster
 - On Windows, clipboard changes are detected as they happen instead of checking on a timer, which uses far less CPU

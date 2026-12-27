@@ -24,6 +24,15 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.1.17" date="2026-12-27">
+      <description>
+        <ul>
+          <li>Scrolling with the mouse wheel is smooth, and long clipboard previews scroll without stutter.</li>
+          <li>The app follows the light or dark setting of your desktop through the desktop portal, also when you change it while Fletch is running.</li>
+          <li>The saved file search index can only be read by your own user account.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.16" date="2026-12-26">
       <description>
         <ul>
