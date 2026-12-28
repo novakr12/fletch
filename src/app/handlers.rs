@@ -84,6 +84,11 @@ impl App {
                     run.success = Some(success);
                     run.error = error;
                     run.cancel = None;
+                    if success {
+                        let raw = run.terminal.iter_lines().collect::<Vec<_>>().join("\n");
+                        run.structured_results =
+                            scripts::parse_script_results(&raw).unwrap_or_default();
+                    }
                     if !run.follow_output && had_error {
                         run.has_unseen_output = true;
                     }

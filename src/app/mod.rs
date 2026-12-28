@@ -21,7 +21,7 @@ use fletch_core::config::{self, Config, ConfigFile, ThemeMode};
 use fletch_core::files::{self, FileEntry};
 use fletch_core::frecency::{self, FrecencyStore};
 use fletch_core::ipc::{self, IpcCommand};
-use fletch_core::scripts::{self, ScriptCommand, ScriptEvent, TerminalBuffer};
+use fletch_core::scripts::{self, ScriptCommand, ScriptEvent, ScriptResultItem, TerminalBuffer};
 use fletch_core::system::{self, MediaInfo, SystemCommand};
 use fletch_core::updates::{self, UpdateCheck};
 use fletch_core::windows::{self, WindowEntry};
@@ -78,6 +78,8 @@ pub struct ScriptRunState {
     pub stdin: Option<mpsc::UnboundedSender<Vec<u8>>>,
     pub success: Option<bool>,
     pub error: Option<String>,
+    /// Structured rows a script printed as JSON, parsed once it exits cleanly.
+    pub structured_results: Vec<ScriptResultItem>,
     pub cancel: Option<tokio::sync::oneshot::Sender<()>>,
     pub follow_output: bool,
     pub has_unseen_output: bool,
@@ -109,6 +111,7 @@ impl ScriptRunState {
             stdin,
             success: None,
             error: None,
+            structured_results: Vec::new(),
             cancel: Some(cancel),
             follow_output: true,
             has_unseen_output: false,
@@ -290,6 +293,7 @@ pub enum Message {
         result: Result<(), String>,
     },
     CopyScriptOutput,
+    ActivateScriptResult(ScriptResultItem),
     #[cfg(not(target_os = "windows"))]
     CopyCommand(String, String),
     StartRecordKeybind(KeybindTarget),
@@ -915,6 +919,19 @@ impl App {
             }
             #[cfg(not(target_os = "windows"))]
             Message::CopyCommand(cmd, label) => self.copy_and_toast(cmd, label, false),
+            Message::ActivateScriptResult(item) => {
+                if let Some(url) = item.url {
+                    let failed = format!("Couldn't open {url}");
+                    named_action(
+                        failed,
+                        move || bangs::open_url(&url),
+                        Some("Opened in browser".to_string()),
+                    )
+                } else {
+                    let text = item.copy.unwrap_or(item.title);
+                    self.copy_and_toast(text, "Copied to clipboard".to_string(), false)
+                }
+            }
             Message::StartRecordKeybind(target) => {
                 if self.recording_keybind == Some(target) {
                     self.recording_keybind = None;

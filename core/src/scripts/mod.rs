@@ -1,6 +1,9 @@
+pub mod provider;
 mod runner;
 mod store;
 mod terminal;
+
+pub use provider::{ScriptResultItem, parse_script_results};
 
 #[cfg(unix)]
 pub use runner::stop_running_scripts;

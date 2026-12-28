@@ -333,7 +333,34 @@ pub(super) fn view_script_run_drawer<'a>(
     );
 
     let term_empty = run.terminal.is_empty();
-    let log_content: Element<'a, Message> = if term_empty {
+    let log_content: Element<'a, Message> = if !run.structured_results.is_empty() {
+        let mut results_col = Column::with_capacity(run.structured_results.len()).width(Fill);
+        for item in &run.structured_results {
+            let info = column![
+                text(&item.title).size(12.5).color(palette.text),
+                (!item.subtitle.is_empty())
+                    .then(|| text(&item.subtitle).size(11).color(palette.muted)),
+            ]
+            .spacing(2)
+            .width(Fill);
+            let badge = text(if item.url.is_some() { "Open" } else { "Copy" })
+                .size(10.5)
+                .color(palette.muted);
+            results_col = results_col.push(
+                button(
+                    row![info, badge]
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                        .width(Fill),
+                )
+                .style(theme::list_row_button(palette))
+                .padding([6, 10])
+                .width(Fill)
+                .on_press(Message::ActivateScriptResult(item.clone())),
+            );
+        }
+        results_col.into()
+    } else if term_empty {
         let (placeholder, color) = if let Some(err) = &run.error {
             (err.as_str(), palette.danger)
         } else if run.running {
