@@ -460,8 +460,74 @@ impl App {
                 let open = named_action(failed, move || files::open_path(&path), None);
                 Task::batch([open, hide])
             }
+            SearchItem::Emoji { glyph, .. } => {
+                let text = glyph.clone();
+                let hide = self.hide_window();
+                let task = blocking_action(
+                    move || clipboard::write_os_text(&text),
+                    Some(format!("Copied {glyph}")),
+                );
+                Task::batch([task, hide])
+            }
             SearchItem::OpenMode { target, .. } => self.switch_mode(target),
         }
+    }
+
+    pub(super) fn on_send_via_dropline(&mut self) -> Task<Message> {
+        let args: Option<(Vec<String>, String)> = match self.mode {
+            PaletteMode::Search => {
+                let idx = self
+                    .selected_index
+                    .checked_sub(usize::from(self.has_instant_card()));
+                idx.and_then(|i| self.cached_results.get(i))
+                    .and_then(|r| match &r.item {
+                        SearchItem::File(f) => Some((
+                            vec!["send".to_owned(), f.path.to_string_lossy().into_owned()],
+                            format!("Sending {} via Dropline…", f.name),
+                        )),
+                        _ => None,
+                    })
+            }
+            PaletteMode::Clipboard => self
+                .cached_clipboard_indices
+                .get(self.selected_index)
+                .and_then(|&i| self.clipboard.items.get(i))
+                .and_then(|item| match item.kind {
+                    ClipboardKind::Text => Some((
+                        vec!["clip".to_owned(), item.content.clone()],
+                        "Sent clipboard via Dropline".to_owned(),
+                    )),
+                    ClipboardKind::Image => item.image_path.as_ref().map(|p| {
+                        (
+                            vec!["send".to_owned(), p.to_string_lossy().into_owned()],
+                            "Sending image via Dropline…".to_owned(),
+                        )
+                    }),
+                }),
+            _ => None,
+        };
+        let Some((args, ok_msg)) = args else {
+            return Task::none();
+        };
+        blocking_action(
+            move || {
+                std::process::Command::new("dropline")
+                    .args(&args)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .map(|_| ())
+                    .map_err(|e| {
+                        if e.kind() == std::io::ErrorKind::NotFound {
+                            "Dropline CLI not found on PATH".to_owned()
+                        } else {
+                            format!("Dropline failed: {e}")
+                        }
+                    })
+            },
+            Some(ok_msg),
+        )
     }
 
     pub(super) fn run_script(

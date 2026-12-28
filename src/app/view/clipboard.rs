@@ -53,17 +53,31 @@ fn text_blocks(content: &str) -> impl Iterator<Item = &str> {
 
 pub(super) fn view_clipboard_body(app: &App, palette: Palette) -> Element<'_, Message> {
     let indices = &app.cached_clipboard_indices;
+    let mut filter_row = iced::widget::Row::new()
+        .spacing(4)
+        .align_y(Alignment::Center);
+    for filter in crate::app::model::ClipboardFilter::ALL {
+        let active = app.clipboard_filter == filter;
+        filter_row = filter_row.push(
+            button(text(filter.label()).size(11))
+                .padding([3, 8])
+                .style(theme::pill_button(palette, active))
+                .on_press(Message::ClipboardFilterChanged(filter)),
+        );
+    }
     let toolbar = container(
         row![
+            filter_row,
+            space::horizontal().width(Fill),
             text(format!("{} items saved", app.clipboard.items.len()))
-                .size(12)
-                .color(palette.muted)
-                .width(Fill),
+                .size(11)
+                .color(palette.muted),
             button(text("Clear Unpinned").size(11))
                 .padding([4, 10])
                 .style(theme::subtle_button(palette))
                 .on_press(Message::ClipboardClearUnpinned),
         ]
+        .spacing(8)
         .align_y(Alignment::Center),
     )
     .padding(Padding::from([8, 16]));

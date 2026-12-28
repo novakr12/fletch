@@ -236,6 +236,15 @@ impl App {
             Key::Named(Named::Enter) if !repeat => {
                 return self.handle_enter(modifiers.control());
             }
+            Key::Character(ref c)
+                if !repeat
+                    && modifiers.control()
+                    && !modifiers.shift()
+                    && !modifiers.alt()
+                    && c.eq_ignore_ascii_case("d") =>
+            {
+                return self.update(Message::SendViaDropline);
+            }
             _ => {}
         }
 

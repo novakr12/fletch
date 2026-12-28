@@ -386,6 +386,7 @@ fn view_result_row<'a>(
             if f.is_dir { "D" } else { "F" },
             Color::from_rgb8(0x94, 0xA3, 0xB8),
         ),
+        SearchItem::Emoji { glyph, .. } => monogram_icon(glyph, Color::from_rgb8(0xF5, 0x9E, 0x0B)),
         SearchItem::OpenMode { .. } => monogram_icon("F", palette.accent),
     };
 

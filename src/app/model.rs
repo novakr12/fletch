@@ -126,6 +126,42 @@ impl SearchFilter {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClipboardFilter {
+    #[default]
+    All,
+    Text,
+    Images,
+    Pinned,
+}
+
+impl ClipboardFilter {
+    pub const ALL: [ClipboardFilter; 4] = [
+        ClipboardFilter::All,
+        ClipboardFilter::Text,
+        ClipboardFilter::Images,
+        ClipboardFilter::Pinned,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Text => "Text",
+            Self::Images => "Images",
+            Self::Pinned => "Pinned",
+        }
+    }
+
+    pub fn matches(self, item: &fletch_core::clipboard::ClipboardItem) -> bool {
+        match self {
+            Self::All => true,
+            Self::Text => item.kind == fletch_core::clipboard::ClipboardKind::Text,
+            Self::Images => item.kind == fletch_core::clipboard::ClipboardKind::Image,
+            Self::Pinned => item.pinned,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SearchItem {
     App(AppEntry),
@@ -134,6 +170,11 @@ pub enum SearchItem {
     Script(ScriptCommand),
     Snippet(Snippet),
     File(FileEntry),
+    Emoji {
+        glyph: String,
+        label: String,
+        keywords: String,
+    },
     OpenMode {
         title: String,
         subtitle: String,
@@ -156,6 +197,7 @@ impl SearchItem {
                     "File"
                 }
             }
+            Self::Emoji { .. } => "Emoji",
             Self::OpenMode { .. } => "View",
         }
     }
@@ -168,6 +210,7 @@ impl SearchItem {
             Self::Script(s) => &s.title,
             Self::Snippet(s) => &s.name,
             Self::File(f) => &f.name,
+            Self::Emoji { label, .. } => label,
             Self::OpenMode { title, .. } => title,
         }
     }
@@ -189,6 +232,7 @@ impl SearchItem {
             }
             Self::Snippet(s) => format!("{}  ·  {}", s.trigger, s.content.replace('\n', " ")),
             Self::File(f) => f.parent_display.clone(),
+            Self::Emoji { keywords, .. } => keywords.clone(),
             Self::OpenMode { subtitle, .. } => subtitle.clone(),
         }
     }
@@ -200,6 +244,7 @@ impl SearchItem {
             Self::Script(s) => Some(s.id.clone()),
             Self::Snippet(s) => Some(format!("snip:{}", s.trigger)),
             Self::File(f) => Some(format!("file:{}", f.path.display())),
+            Self::Emoji { glyph, .. } => Some(format!("emoji:{glyph}")),
             Self::Window(_) | Self::OpenMode { .. } => None,
         }
     }
@@ -300,6 +345,19 @@ pub fn rank_results(
 ) -> Vec<RankedItem> {
     if max_results == 0 {
         return Vec::new();
+    }
+    if let Some(rest) = raw_query.trim().strip_prefix(':') {
+        return fletch_core::emoji::search_emojis(rest, max_results)
+            .into_iter()
+            .map(|e| RankedItem {
+                item: SearchItem::Emoji {
+                    glyph: e.glyph.to_owned(),
+                    label: format!("{}  {}", e.glyph, e.name),
+                    keywords: e.keywords.to_owned(),
+                },
+                indices: Vec::new(),
+            })
+            .collect();
     }
     let (filter, query) = parse_prefixed_query(raw_query, active_filter);
     let q = query.trim();

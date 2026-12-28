@@ -5,6 +5,7 @@ pub mod bangs;
 pub mod calc;
 pub mod clipboard;
 pub mod config;
+pub mod emoji;
 pub mod files;
 pub mod frecency;
 #[cfg(test)]

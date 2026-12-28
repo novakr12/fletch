@@ -257,6 +257,8 @@ pub enum Message {
     ClipboardTogglePin(String),
     ClipboardDelete(String),
     ClipboardClearUnpinned,
+    ClipboardFilterChanged(model::ClipboardFilter),
+    SendViaDropline,
     ResultsScrolled {
         offset_y: f32,
         viewport_h: f32,
@@ -387,6 +389,7 @@ pub struct App {
     pub(super) clip_thumbs: IconCache,
     pub(super) clip_preview: Option<(String, image::Handle)>,
     pub(super) clip_preview_pending: Option<String>,
+    pub(super) clipboard_filter: model::ClipboardFilter,
     pub(super) cached_clipboard_indices: Vec<usize>,
     cached_theme: Theme,
     cached_palette: Palette,
@@ -554,6 +557,7 @@ impl App {
             clip_thumbs: IconCache::default(),
             clip_preview: None,
             clip_preview_pending: None,
+            clipboard_filter: model::ClipboardFilter::All,
             cached_clipboard_indices: Vec::new(),
             cached_theme,
             cached_palette,
@@ -655,6 +659,9 @@ impl App {
         let q = self.query.trim().to_lowercase();
         self.cached_clipboard_indices.clear();
         for (idx, item) in self.clipboard.items.iter().enumerate() {
+            if !self.clipboard_filter.matches(item) {
+                continue;
+            }
             if q.is_empty() || contains_ci(&item.content, &q) || contains_ci(&item.preview, &q) {
                 self.cached_clipboard_indices.push(idx);
             }
@@ -827,6 +834,16 @@ impl App {
             Message::ClipboardTogglePin(id) => self.on_clipboard_toggle_pin(id),
             Message::ClipboardDelete(id) => self.on_clipboard_delete(id),
             Message::ClipboardClearUnpinned => self.on_clipboard_clear_unpinned(),
+            Message::ClipboardFilterChanged(filter) => {
+                self.clipboard_filter = filter;
+                self.selected_index = 0;
+                self.recompute_clipboard_filter();
+                Task::batch([
+                    self.sync_selection_target(true),
+                    self.ensure_clipboard_preview(),
+                ])
+            }
+            Message::SendViaDropline => self.on_send_via_dropline(),
             Message::ScriptArgChanged(val) => {
                 if let PaletteMode::ScriptArg { input, .. } = &mut self.mode {
                     *input = val;

@@ -24,6 +24,11 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.1.19" date="2026-12-28">
+      <description>
+        <p>Add offline emoji picker, clipboard filter pills, and Ctrl+D Dropline bridge.</p>
+      </description>
+    </release>
     <release version="0.1.18" date="2026-12-28">
       <description>
         <p>Automatically restart the background daemon after package updates once hidden and idle.</p>
