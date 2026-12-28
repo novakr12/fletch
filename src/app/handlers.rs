@@ -47,6 +47,7 @@ impl App {
 
     pub(super) fn on_script_event(&mut self, run_id: u64, ev: ScriptEvent) -> Task<Message> {
         let mut was_interactive_finish = false;
+        let mut script_finished = false;
         let mut asking = None;
         {
             let Some(run) = self.script_run.as_mut().filter(|r| r.run_id == run_id) else {
@@ -74,6 +75,7 @@ impl App {
                     run.mask_input = hidden;
                 }
                 ScriptEvent::Finished { success, error } => {
+                    script_finished = true;
                     was_interactive_finish = run.interactive;
                     let had_error = error.is_some();
                     run.running = false;
@@ -105,6 +107,9 @@ impl App {
             return Task::perform(tokio::time::sleep(QUESTION_PAUSE), move |()| {
                 Message::ScriptQuiet(run_id, activity)
             });
+        }
+        if script_finished && self.window_id.is_none() && self.can_auto_restart() {
+            return self.restart_daemon("--daemon");
         }
         Task::none()
     }

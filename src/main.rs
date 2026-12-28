@@ -5,6 +5,7 @@ mod appearance;
 mod hotkey;
 mod icons;
 mod keybinds;
+mod reexec;
 mod theme;
 mod tray;
 
@@ -152,6 +153,7 @@ fn main() -> iced::Result {
         }
     };
 
+    reexec::record_current_binary();
     let result = iced::daemon(
         move || App::boot(start_hidden, initial_mode.clone()),
         App::update,
@@ -164,6 +166,7 @@ fn main() -> iced::Result {
     .run();
     #[cfg(unix)]
     scripts::stop_running_scripts();
+    reexec::exec_if_pending();
     result
 }
 

@@ -68,6 +68,20 @@ impl App {
     }
 
     pub(super) fn show_window(&mut self, target_mode: Option<PaletteMode>) -> Task<Message> {
+        if self.window_id.is_none()
+            && self.can_auto_restart()
+            && matches!(
+                target_mode,
+                None | Some(PaletteMode::Search | PaletteMode::Clipboard)
+            )
+        {
+            let arg = if matches!(target_mode, Some(PaletteMode::Clipboard)) {
+                "--clipboard"
+            } else {
+                "--show"
+            };
+            return self.restart_daemon(arg);
+        }
         let known_error = self.config_error.clone();
         if let Err(text) = self.sync_config()
             && known_error.as_ref() != Some(&text)
@@ -162,6 +176,9 @@ impl App {
         self.clip_preview_pending = None;
         self.icon_cache.trim_if_large(MAX_CACHED_ICONS);
         self.clip_thumbs.trim_if_large(MAX_CACHED_CLIP_THUMBS);
+        if self.can_auto_restart() {
+            return self.restart_daemon("--daemon");
+        }
         if let Some(id) = self.window_id.take() {
             window::close(id)
         } else {

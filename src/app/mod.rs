@@ -429,6 +429,7 @@ pub struct App {
     pub(super) hovered_script_row: Option<usize>,
     pending_confirm: Option<(Confirm, Instant)>,
     pub(super) update_check: UpdateCheck,
+    pub(super) exiting: bool,
 }
 
 impl App {
@@ -595,6 +596,7 @@ impl App {
             hovered_script_row: None,
             pending_confirm: None,
             update_check: UpdateCheck::default(),
+            exiting: false,
         };
         app.recompute_clipboard_filter();
         if let Some(text) = app.config_error.clone() {

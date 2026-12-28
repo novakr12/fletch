@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           fletch
-Version:        0.1.17
+Version:        0.1.18
 Release:        1%{?dist}
 Summary:        Fast command palette, app launcher, clipboard hub, and script runner
 
@@ -83,6 +83,9 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Fletch.svg
 
 %changelog
+* Mon Dec 28 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.18-1
+- Automatically restart the background daemon after package updates once hidden and idle
+
 * Sun Dec 27 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.17-1
 - Scrolling with the mouse wheel is smooth, and long clipboard previews scroll without stutter
 - The app follows the light or dark setting of your desktop through the desktop portal, also when you change it while Fletch is running

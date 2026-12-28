@@ -650,7 +650,22 @@ impl App {
         }
     }
 
+    /// True when the palette is idle and the binary on disk has been replaced,
+    /// so restarting the daemon is safe and invisible to the user.
+    pub(super) fn can_auto_restart(&self) -> bool {
+        !self.exiting
+            && !self.script_run.as_ref().is_some_and(|r| r.running)
+            && !self.mode.has_draft()
+            && crate::reexec::binary_updated()
+    }
+
+    pub(super) fn restart_daemon(&mut self, arg: &'static str) -> Task<Message> {
+        crate::reexec::schedule_restart(arg);
+        self.quit_app()
+    }
+
     pub(super) fn quit_app(&mut self) -> Task<Message> {
+        self.exiting = true;
         crate::tray::shutdown();
         crate::hotkey::shutdown();
         if let Some(run) = self.script_run.as_mut() {
