@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 pub const APP_LOGO_SVG: &str = include_str!("../assets/fletch.svg");
+const TRAY_ICON_SVG: &str = include_str!("../assets/fletch-tray.svg");
 
 pub fn rasterize_svg(svg: &str, pixels: u32) -> Option<Vec<u8>> {
     rasterize_svg_bytes(svg.as_bytes(), pixels)
@@ -46,7 +47,7 @@ pub fn app_window_icon() -> Option<window::Icon> {
 }
 
 pub fn tray_rgba(size: u32) -> Option<Vec<u8>> {
-    rasterize_svg(APP_LOGO_SVG, size)
+    rasterize_svg(TRAY_ICON_SVG, size)
 }
 
 pub type RgbaImage = (Vec<u8>, u32, u32);
