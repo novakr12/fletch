@@ -96,11 +96,7 @@ impl App {
             }
             if run.running
                 && run.interactive
-                && (run.mask_input
-                    || run
-                        .terminal
-                        .current_line()
-                        .is_some_and(scripts::looks_like_question))
+                && (run.mask_input || run.terminal.prompt_question().is_some())
             {
                 asking = Some(run.activity);
             }
@@ -180,7 +176,12 @@ impl App {
             return Task::none();
         };
         let title = format!("{} is waiting for you", run.title);
-        let line = run.terminal.current_line().unwrap_or("").trim();
+        let line = run
+            .terminal
+            .prompt_question()
+            .or_else(|| run.terminal.current_line())
+            .unwrap_or("")
+            .trim();
         let body = if line.is_empty() {
             "It needs your input".to_string()
         } else {

@@ -201,6 +201,39 @@ impl TerminalBuffer {
         self.lines.get(self.row).map(|l| l.text.as_str())
     }
 
+    /// Best-effort detection of the prompt a script is currently waiting on.
+    ///
+    /// Multi-line TUIs (`@clack/prompts`, `inquirer`, `dialoguer`) draw the
+    /// question several rows above the cursor and follow it with a radio or
+    /// confirm selector, so the last rows are scanned instead of only the
+    /// cursor row.
+    pub fn prompt_question(&self) -> Option<&str> {
+        if let Some(found) = self
+            .lines
+            .iter()
+            .rev()
+            .take(PROMPT_SCAN_LINES)
+            .find(|line| looks_like_question(&line.text))
+        {
+            return Some(found.text.as_str());
+        }
+        let len = self.lines.len();
+        let selector_idx = (len.saturating_sub(SELECTOR_SCAN_LINES)..len)
+            .rev()
+            .find(|&idx| is_tui_selector(&self.lines[idx].text))?;
+        // The selector row itself is UI chrome; the prompt text lives above it.
+        if let Some(above) = self
+            .lines
+            .iter()
+            .take(selector_idx)
+            .rev()
+            .find(|line| has_prompt_text(&line.text))
+        {
+            return Some(above.text.as_str());
+        }
+        Some(self.lines[selector_idx].text.as_str())
+    }
+
     pub fn push_str(&mut self, chunk: &str) {
         for ch in chunk.chars() {
             match self.parser {
@@ -446,6 +479,34 @@ pub fn looks_like_question(line: &str) -> bool {
         || lower.split_whitespace().any(|word| word.ends_with('?'))
 }
 
+/// How many trailing rows are scanned for a question line.
+const PROMPT_SCAN_LINES: usize = 4;
+/// How many trailing rows are scanned for a TUI radio/confirm selector.
+const SELECTOR_SCAN_LINES: usize = 3;
+
+/// Leading box-drawing decorations used to frame TUI prompts.
+fn trim_box_prefix(line: &str) -> &str {
+    line.trim_start_matches(|c: char| c.is_whitespace() || is_box_char(c))
+}
+
+fn is_box_char(c: char) -> bool {
+    matches!(c, '│' | '├' | '└' | '◆' | '◇')
+}
+
+/// True when the line carries text besides box-drawing chrome (`│`, `└`, …).
+fn has_prompt_text(line: &str) -> bool {
+    !trim_box_prefix(line).trim().is_empty()
+}
+
+/// Radio (`○`/`●`) or confirm (`❯`/`▸`) selector row rendered by TUI prompts.
+fn is_tui_selector(line: &str) -> bool {
+    if line.contains('○') && line.contains('●') {
+        return true;
+    }
+    let trimmed = trim_box_prefix(line);
+    trimmed.starts_with("❯ ") || trimmed.starts_with("▸ ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -519,6 +580,35 @@ mod tests {
         assert!(!looks_like_password_prompt(
             "Password updated successfully."
         ));
+    }
+
+    #[test]
+    fn detects_multiline_tui_prompt_questions() {
+        let mut buf = TerminalBuffer::new(50);
+        buf.push_str(
+            "│  Snyk · 3 issues\n│\n◆  Install the update for find-skills anyway?\n│  ○ Yes / ● No\n└",
+        );
+        assert_eq!(
+            buf.prompt_question(),
+            Some("◆  Install the update for find-skills anyway?")
+        );
+
+        // A selector without a `?`/`:` fallback still resolves to the row above.
+        let mut selector = TerminalBuffer::new(50);
+        selector.push_str("│  Pick a package manager\n│  ○ npm / ● pnpm\n└");
+        assert_eq!(
+            selector.prompt_question(),
+            Some("│  Pick a package manager")
+        );
+
+        // Progress and status chatter is never reported as a prompt.
+        let mut status = TerminalBuffer::new(50);
+        status.push_str("│  Snyk · 3 issues\n│\nDownloading 45% [====>     ] 1.2 MiB/s\n└");
+        assert_eq!(status.prompt_question(), None);
+
+        let mut building = TerminalBuffer::new(50);
+        building.push_str("Building fletch v0.1.13\nGET https://example.com/?page=2\n└");
+        assert_eq!(building.prompt_question(), None);
     }
 
     #[test]
