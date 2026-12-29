@@ -1,4 +1,3 @@
-use super::actions::dropline_result;
 use super::*;
 use fletch_core::scripts::ScriptMode;
 use iced::futures::StreamExt;
@@ -757,7 +756,7 @@ fn a_key_press_stops_the_wheel_glide() {
 fn a_failed_dropline_send_is_reported() {
     let run = |script: &str| {
         let mut shell = std::process::Command::new("sh");
-        dropline_result(shell.args(["-c", script]).output())
+        actions::dropline_result(shell.args(["-c", script]).output())
     };
     assert_eq!(run("exit 0"), Ok(()));
     assert_eq!(
