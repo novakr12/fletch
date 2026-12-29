@@ -77,6 +77,25 @@ where
     )
 }
 
+pub(super) fn dropline_result(
+    finished: std::io::Result<std::process::Output>,
+) -> Result<(), String> {
+    let output = finished.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            "Dropline CLI not found on PATH".to_owned()
+        } else {
+            format!("Dropline failed: {e}")
+        }
+    })?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let reason = stderr.trim().lines().last().unwrap_or("it stopped early");
+    let reason = reason.strip_prefix("error: ").unwrap_or(reason);
+    Err(format!("Dropline failed: {reason}"))
+}
+
 pub(super) fn config_error_text(err: &std::io::Error) -> String {
     format!("config.json problem, settings are not saved: {err}")
 }
@@ -474,7 +493,7 @@ impl App {
     }
 
     pub(super) fn on_send_via_dropline(&mut self) -> Task<Message> {
-        let args: Option<(Vec<String>, String)> = match self.mode {
+        let args: Option<(Option<String>, Vec<String>, String)> = match self.mode {
             PaletteMode::Search => {
                 let idx = self
                     .selected_index
@@ -482,8 +501,9 @@ impl App {
                 idx.and_then(|i| self.cached_results.get(i))
                     .and_then(|r| match &r.item {
                         SearchItem::File(f) => Some((
+                            None,
                             vec!["send".to_owned(), f.path.to_string_lossy().into_owned()],
-                            format!("Sending {} via Dropline…", f.name),
+                            format!("Sent {} via Dropline", f.name),
                         )),
                         _ => None,
                     })
@@ -494,37 +514,35 @@ impl App {
                 .and_then(|&i| self.clipboard.items.get(i))
                 .and_then(|item| match item.kind {
                     ClipboardKind::Text => Some((
-                        vec!["clip".to_owned(), item.content.clone()],
+                        Some(item.content.clone()),
+                        vec!["clip".to_owned()],
                         "Sent clipboard via Dropline".to_owned(),
                     )),
                     ClipboardKind::Image => item.image_path.as_ref().map(|p| {
                         (
+                            None,
                             vec!["send".to_owned(), p.to_string_lossy().into_owned()],
-                            "Sending image via Dropline…".to_owned(),
+                            "Sent image via Dropline".to_owned(),
                         )
                     }),
                 }),
             _ => None,
         };
-        let Some((args, ok_msg)) = args else {
+        let Some((text, args, ok_msg)) = args else {
             return Task::none();
         };
+        self.set_toast("Sending via Dropline…", false);
         blocking_action(
             move || {
-                std::process::Command::new("dropline")
+                if let Some(text) = text {
+                    clipboard::write_os_text(&text).map_err(|e| e.to_string())?;
+                }
+                let finished = std::process::Command::new("dropline")
                     .args(&args)
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                    .map(|_| ())
-                    .map_err(|e| {
-                        if e.kind() == std::io::ErrorKind::NotFound {
-                            "Dropline CLI not found on PATH".to_owned()
-                        } else {
-                            format!("Dropline failed: {e}")
-                        }
-                    })
+                    .output();
+                dropline_result(finished)
             },
             Some(ok_msg),
         )

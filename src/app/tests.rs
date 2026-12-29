@@ -1,3 +1,4 @@
+use super::actions::dropline_result;
 use super::*;
 use fletch_core::scripts::ScriptMode;
 use iced::futures::StreamExt;
@@ -749,4 +750,22 @@ fn a_key_press_stops_the_wheel_glide() {
     let offsets = scroll_offsets(-1.0, Some(down));
     assert!(!offsets.is_empty());
     assert!(*offsets.last().unwrap() < 50.0, "{offsets:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_dropline_send_is_reported() {
+    let run = |script: &str| {
+        let mut shell = std::process::Command::new("sh");
+        dropline_result(shell.args(["-c", script]).output())
+    };
+    assert_eq!(run("exit 0"), Ok(()));
+    assert_eq!(
+        run("echo 'error: peer not found' >&2; exit 1"),
+        Err("Dropline failed: peer not found".to_owned())
+    );
+    assert_eq!(
+        run("exit 1"),
+        Err("Dropline failed: it stopped early".to_owned())
+    );
 }
