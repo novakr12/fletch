@@ -10,6 +10,7 @@ const RAMP_START_PX: f32 = 120.0;
 const RAMP_END_PX: f32 = 480.0;
 const MOST_CATCH_UP: Duration = Duration::from_millis(17);
 
+// Shorter jumps glide slightly slower while bigger multi-notch scrolls speed up.
 fn duration_ms(distance: f32) -> f32 {
     let share = ((distance.abs() - RAMP_START_PX) / (RAMP_END_PX - RAMP_START_PX)).clamp(0.0, 1.0);
     LONGEST_MS - share * (LONGEST_MS - SHORTEST_MS)
@@ -43,6 +44,7 @@ impl Glide {
         (ms / self.duration_ms).clamp(0.0, 1.0)
     }
 
+    // Cubic Hermite curve carrying over the current velocity (lead) so rapid notches blend smoothly.
     fn travelled(&self, u: f32) -> f32 {
         let ease = u * u * (3.0 - 2.0 * u);
         let launch = u * (1.0 - u) * (1.0 - u);

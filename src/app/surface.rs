@@ -50,6 +50,7 @@ impl App {
             decorations: false,
             position: window::Position::Centered,
             level: window::Level::AlwaysOnTop,
+            // Keep the background daemon and clipboard watcher alive when the palette closes.
             exit_on_close_request: false,
             icon: icons::app_window_icon(),
             #[cfg(target_os = "linux")]
@@ -68,6 +69,7 @@ impl App {
     }
 
     pub(super) fn show_window(&mut self, target_mode: Option<PaletteMode>) -> Task<Message> {
+        // If the binary was updated while hidden, re-exec now so the user opens the new build.
         if self.window_id.is_none()
             && self.can_auto_restart()
             && matches!(

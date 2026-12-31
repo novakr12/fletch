@@ -87,6 +87,7 @@ pub fn start(tx: UnboundedSender<TrayEvent>) {
         }
     }
 
+    // StatusNotifierItem expects big-endian ARGB pixmaps, so swizzle from RGBA.
     let mut icons = Vec::new();
     for px in [24u32, 48u32] {
         if let Some(rgba) = crate::icons::tray_rgba(px) {
@@ -106,6 +107,7 @@ pub fn start(tx: UnboundedSender<TrayEvent>) {
 
     tokio::spawn(async move {
         let tray = FletchTray { tx, icons };
+        // Register even if the desktop tray host starts up after Fletch.
         let _ = tray.assume_sni_available(true).spawn().await;
     });
 }

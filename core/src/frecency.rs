@@ -81,6 +81,7 @@ impl FrecencyStore {
         Self::entry_score(*entry, now_secs)
     }
 
+    // 14-day half-life on total usage plus a linear 24-hour boost so recent picks surface quickly.
     fn entry_score(entry: FrecencyEntry, now_secs: u64) -> f64 {
         let age = now_secs.saturating_sub(entry.last_used) as f64;
         let decay = 0.5_f64.powf(age / HALF_LIFE_SECS);
@@ -92,6 +93,7 @@ impl FrecencyStore {
         (entry.count as f64) * decay + recency_bonus
     }
 
+    // Partition in linear time to keep the top entries without sorting the full map.
     fn trim_at(&mut self, now_secs: u64, keep: usize) {
         if self.entries.len() <= keep {
             return;

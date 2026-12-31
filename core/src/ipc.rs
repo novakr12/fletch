@@ -65,6 +65,8 @@ pub fn port_file_path() -> PathBuf {
     crate::config::data_dir().join("ipc.port")
 }
 
+// Cap line length and verify the per-instance token in constant time (used on Windows TCP
+// where Unix socket file permissions aren't available).
 async fn handle_connection<S>(
     stream: S,
     tx: UnboundedSender<IpcCommand>,
