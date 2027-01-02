@@ -20,6 +20,7 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=force
+AppMutex=Local\io.github.novakr12.Fletch
 SetupIconFile=..\..\assets\fletch.ico
 UninstallDisplayIcon={app}\fletch.exe
 OutputDir={#OutputDir}
@@ -42,3 +43,40 @@ Name: "{userstartup}\Fletch"; Filename: "{app}\fletch.exe"; Parameters: "--daemo
 
 [Run]
 Filename: "{app}\fletch.exe"; Parameters: "--daemon"; Description: "Start Fletch in the background"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+Filename: "{app}\fletch.exe"; Parameters: "--quit"; Flags: runhidden waituntilterminated; RunOnceId: "QuitFletch"
+
+[Code]
+function InitializeSetup(): Boolean;
+var
+  InstallDir, ExePath: String;
+  ResultCode: Integer;
+begin
+  if CheckForMutexes('Local\io.github.novakr12.Fletch') then
+  begin
+    if RegQueryStringValue(
+         HKCU,
+         'Software\Microsoft\Windows\CurrentVersion\Uninstall\{D6F4B812-3A9E-4C71-9E5A-2B1F8D6C3E40}_is1',
+         'InstallLocation',
+         InstallDir
+       ) then
+    begin
+      ExePath := AddBackslash(InstallDir) + 'fletch.exe';
+      if FileExists(ExePath) then
+        Exec(ExePath, '--quit', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    end;
+  end;
+  Result := True;
+end;
+
+function InitializeUninstall(): Boolean;
+var
+  ExePath: String;
+  ResultCode: Integer;
+begin
+  ExePath := ExpandConstant('{app}\fletch.exe');
+  if FileExists(ExePath) then
+    Exec(ExePath, '--quit', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Result := True;
+end;

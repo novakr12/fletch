@@ -12,7 +12,7 @@ Fast, lightweight, local-first command palette for Linux and Windows — app lau
 
 - **Unified search**: launch apps, switch open windows, and find files from a single fuzzy prompt.
 - **Instant tools**: calculator, unit conversions, color previews, timestamps, direct URLs, and `!bangs` web search.
-- **Clipboard history**: text and image capture with side-by-side previews, pinning, and quick paste. On GNOME with Wayland, new entries are picked up when you open Fletch.
+- **Clipboard history**: text and image capture with side-by-side previews, pinning, and quick paste. On GNOME with Wayland, new entries are picked up when you open Fletch. Wayland needs `wl-clipboard`, which the cargo and `.tar.gz` installs do not add.
 - **Script runner**: add, edit, and run custom scripts with live streaming output and interactive terminal prompts. A notification tells you when a script needs your input (including multi-line TUI prompts) while Fletch is hidden.
 - **Themes & accents**: dark, light, and system themes with monochrome and color accent presets.
 - **Low overhead**: native background daemon with system tray, automatic restart after package updates, and minimal memory usage.
@@ -58,7 +58,7 @@ Run `fletch --help` for all CLI flags (`--toggle`, `--show`, `--clipboard`, `--a
 
 ## Scripts
 
-Add and edit scripts from the **Scripts** tab, via `fletch --add-script`, or by placing `.sh`, `.py`, `.js`, or `.ps1` files in `~/.config/fletch/scripts/` (`%APPDATA%\fletch\scripts\` on Windows). Optional `@fletch.*` header comments customize `title`, `description`, `mode` (`full`, `interactive`, `silent`, `terminal-window`), `arg`, and `timeout` in seconds (30 by default, up to 3600; `0` means no limit). Interactive scripts have no limit unless you set one. `terminal-window` opens the script in your own terminal, with full colors and no time limit, and keeps the window open when it ends. Scripts added with an older version keep their 30 second limit until you choose **No limit** in Edit.
+Add and edit scripts from the **Scripts** tab, via `fletch --add-script`, or by placing `.sh`, `.py`, `.js`, or `.ps1` files in `~/.config/fletch/scripts/` (`%APPDATA%\fletch\scripts\` on Windows). On Linux, `.ps1` files need PowerShell (`pwsh`). Optional `@fletch.*` header comments customize `title`, `description`, `mode` (`full`, `interactive`, `silent`, `terminal-window`), `arg`, and `timeout` in seconds (30 by default, up to 3600; `0` means no limit). Interactive scripts have no limit unless you set one. `terminal-window` opens the script in your own terminal, with full colors and no time limit, and keeps the window open when it ends. Scripts added with an older version keep their 30 second limit until you choose **No limit** in Edit.
 
 While a script runs, its output fills the window, and `PgUp` / `PgDn` scroll it. Press `↑` / `↓` or `Tab`, or start typing, to get back to the results; the log then shrinks to a panel at the bottom. **Expand** and **Shrink** switch between the two sizes. Only one script with output runs at a time.
 

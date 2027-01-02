@@ -36,6 +36,7 @@
             vulkan-loader
             libGL
           ];
+          runtimeLibPath = pkgs.lib.makeLibraryPath runtimeLibs;
           fletch = pkgs.rustPlatform.buildRustPackage {
             pname = "fletch";
             version = cargoToml.package.version;
@@ -67,7 +68,9 @@
 
             postFixup = ''
               wrapProgram "$out/bin/fletch" \
-                --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath runtimeLibs}"
+                --set FLETCH_NIX_LD_LIBRARY_PATH "${runtimeLibPath}" \
+                --prefix LD_LIBRARY_PATH : "${runtimeLibPath}" \
+                --suffix PATH : "${pkgs.lib.makeBinPath [ pkgs.wl-clipboard ]}"
             '';
 
             meta = with pkgs.lib; {
