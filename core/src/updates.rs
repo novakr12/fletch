@@ -53,6 +53,7 @@ fn compare(current: &str, answer: &[u8]) -> Option<UpdateCheck> {
 
 async fn fetch_latest() -> io::Result<Vec<u8>> {
     let mut cmd = tokio::process::Command::new("curl");
+    crate::sanitize_tokio_child_env(&mut cmd);
     cmd.args([
         "--fail",
         "--silent",

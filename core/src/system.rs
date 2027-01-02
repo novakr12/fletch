@@ -1,6 +1,6 @@
 use std::io;
-#[cfg(not(target_os = "windows"))]
-use std::process::Command;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+use std::process::{Command, Stdio};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SystemActionKind {
@@ -285,15 +285,7 @@ pub async fn control_media(action: SystemActionKind) -> io::Result<()> {
 
 #[cfg(target_os = "linux")]
 fn terminate_session(id: &str) -> io::Result<()> {
-    let out = Command::new("loginctl")
-        .args(["terminate-session", id])
-        .output()?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        let reason = String::from_utf8_lossy(&out.stderr);
-        Err(io::Error::other(reason.trim().to_string()))
-    }
+    run_checked("loginctl", &["terminate-session", id])
 }
 
 #[cfg(target_os = "linux")]
@@ -312,22 +304,10 @@ pub fn execute_system_action(action: SystemActionKind) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         match action {
-            SystemActionKind::Lock => {
-                spawn_quiet("loginctl", &["lock-session"])?;
-                Ok(())
-            }
-            SystemActionKind::Sleep => {
-                spawn_quiet("systemctl", &["suspend"])?;
-                Ok(())
-            }
-            SystemActionKind::Reboot => {
-                spawn_quiet("systemctl", &["reboot"])?;
-                Ok(())
-            }
-            SystemActionKind::Shutdown => {
-                spawn_quiet("systemctl", &["poweroff"])?;
-                Ok(())
-            }
+            SystemActionKind::Lock => run_checked("loginctl", &["lock-session"]),
+            SystemActionKind::Sleep => run_checked("systemctl", &["suspend"]),
+            SystemActionKind::Reboot => run_checked("systemctl", &["reboot"]),
+            SystemActionKind::Shutdown => run_checked("systemctl", &["poweroff"]),
             SystemActionKind::Logout => {
                 let own_session = std::env::var("XDG_SESSION_ID").unwrap_or_default();
                 end_desktop_session(own_session.trim(), terminate_session)
@@ -340,7 +320,7 @@ pub fn execute_system_action(action: SystemActionKind) -> io::Result<()> {
                     SystemActionKind::MediaNext => "next",
                     _ => "previous",
                 };
-                if spawn_quiet("playerctl", &[arg]).is_ok() {
+                if run_checked("playerctl", &[arg]).is_ok() {
                     return Ok(());
                 }
                 Err(io::Error::new(
@@ -380,18 +360,8 @@ pub fn execute_system_action(action: SystemActionKind) -> io::Result<()> {
                     .map_err(io::Error::other)?;
                 Ok(())
             }
-            SystemActionKind::Reboot => {
-                std::process::Command::new("shutdown")
-                    .args(["/r", "/t", "0"])
-                    .spawn()?;
-                Ok(())
-            }
-            SystemActionKind::Shutdown => {
-                std::process::Command::new("shutdown")
-                    .args(["/s", "/t", "0"])
-                    .spawn()?;
-                Ok(())
-            }
+            SystemActionKind::Reboot => run_checked("shutdown", &["/r", "/t", "0"]),
+            SystemActionKind::Shutdown => run_checked("shutdown", &["/s", "/t", "0"]),
             SystemActionKind::MediaPlayPause
             | SystemActionKind::MediaNext
             | SystemActionKind::MediaPrevious => {
@@ -412,7 +382,6 @@ pub fn execute_system_action(action: SystemActionKind) -> io::Result<()> {
     #[cfg(all(not(target_os = "linux"), not(target_os = "windows")))]
     {
         let _ = action;
-        let _ = spawn_quiet;
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "system action unsupported on this OS",
@@ -420,11 +389,35 @@ pub fn execute_system_action(action: SystemActionKind) -> io::Result<()> {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
-fn spawn_quiet(program: &str, args: &[&str]) -> io::Result<()> {
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn run_checked(program: &str, args: &[&str]) -> io::Result<()> {
     let mut cmd = Command::new(program);
-    cmd.args(args);
-    crate::spawn_detached(cmd)
+    crate::sanitize_child_env(&mut cmd);
+    cmd.args(args).stdin(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(crate::CREATE_NO_WINDOW);
+    }
+    let out = cmd.output()?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let reason = stderr.trim();
+        let reason = if reason.is_empty() {
+            stdout.trim()
+        } else {
+            reason
+        };
+        let msg = if reason.is_empty() {
+            format!("{program} exited with {}", out.status)
+        } else {
+            reason.to_string()
+        };
+        Err(io::Error::other(msg))
+    }
 }
 
 #[cfg(test)]
@@ -468,5 +461,14 @@ mod tests {
         assert_eq!(run("3", "auto"), (true, "auto".to_string()));
         assert_eq!(run("3", "3"), (true, "auto 3".to_string()));
         assert_eq!(run("", "3"), (false, "auto".to_string()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_system_commands_report_their_stderr() {
+        assert!(run_checked("sh", &["-c", "exit 0"]).is_ok());
+        let err = run_checked("sh", &["-c", "echo 'inhibited by dnf' >&2; exit 1"])
+            .expect_err("non-zero exit should fail");
+        assert_eq!(err.to_string(), "inhibited by dnf");
     }
 }

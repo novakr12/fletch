@@ -68,6 +68,21 @@ pub fn stop_running_scripts() {
     stop_groups(&groups);
 }
 
+/// Whether any script process group started by Fletch is still running.
+pub fn has_running_scripts() -> bool {
+    #[cfg(unix)]
+    {
+        !RUNNING_GROUPS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 #[cfg(unix)]
 fn stop_groups(groups: &[i32]) {
     for &pgid in groups {
@@ -152,11 +167,7 @@ pub async fn run_script(script: &ScriptCommand, arg: Option<&str>) -> io::Result
         .ok()
         .flatten();
 
-    let mut cmd = build_tokio_command(&script.path, interp);
-    if let Some(value) = arg {
-        cmd.arg(value);
-        cmd.env("FLETCH_ARG", value);
-    }
+    let mut cmd = build_tokio_command(&script.path, interp, arg);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -474,11 +485,7 @@ fn pty_slave_path(master_fd: libc::c_int) -> io::Result<String> {
 
 fn spawn_pipe_stream(script: &ScriptCommand, arg: Option<&str>) -> io::Result<StreamingScript> {
     let interp = script_interpreter(&script.path);
-    let mut cmd = build_tokio_command(&script.path, interp);
-    if let Some(value) = arg {
-        cmd.arg(value);
-        cmd.env("FLETCH_ARG", value);
-    }
+    let mut cmd = build_tokio_command(&script.path, interp, arg);
     let interactive = script.mode == ScriptMode::Interactive;
     cmd.stdin(if interactive {
         Stdio::piped()
@@ -649,7 +656,7 @@ fn terminal_argv(script: &ScriptCommand, arg: Option<&str>) -> Vec<OsString> {
 /// Run a script in the user's own terminal and keep the window open afterwards.
 #[cfg(unix)]
 pub fn open_script_in_terminal(script: &ScriptCommand, arg: Option<&str>) -> io::Result<()> {
-    crate::apps::open_in_terminal(&terminal_argv(script, arg))
+    crate::apps::open_in_terminal(&terminal_argv(script, arg), None)
 }
 
 /// Run a script in a new console and keep the window open afterwards.
@@ -675,15 +682,80 @@ pub fn open_script_in_terminal(script: &ScriptCommand, arg: Option<&str>) -> io:
     cmd.spawn().map(drop)
 }
 
-fn script_interpreter(path: &Path) -> Option<&'static str> {
+#[cfg(any(target_os = "windows", test))]
+fn is_windows_apps_dir(dir: &Path) -> bool {
+    dir.components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("WindowsApps"))
+    })
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn resolve_windows_python_in(dirs: &[std::path::PathBuf]) -> &'static str {
+    let has_exe = |exe: &str, skip_store: bool| {
+        dirs.iter()
+            .any(|dir| (!skip_store || !is_windows_apps_dir(dir)) && dir.join(exe).is_file())
+    };
+    // Prefer real Python installs over Microsoft Store App Execution Alias stubs.
+    for (name, exe) in [
+        ("py", "py.exe"),
+        ("python", "python.exe"),
+        ("python3", "python3.exe"),
+    ] {
+        if has_exe(exe, true) {
+            return name;
+        }
+    }
+    for (name, exe) in [("python", "python.exe"), ("python3", "python3.exe")] {
+        if has_exe(exe, false) {
+            return name;
+        }
+    }
+    "python"
+}
+
+#[cfg(target_os = "windows")]
+fn windows_python_interpreter() -> &'static str {
+    let dirs: Vec<std::path::PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    resolve_windows_python_in(&dirs)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn ps_script_command(path: &Path, arg: Option<&str>) -> String {
+    use super::store::ps_single_quote;
+
+    let mut cmd = String::from(
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+         $OutputEncoding = [System.Text.Encoding]::UTF8; \
+         $global:LASTEXITCODE = 0; & ",
+    );
+    cmd.push_str(&ps_single_quote(&path.to_string_lossy()));
+    if let Some(value) = arg {
+        cmd.push(' ');
+        cmd.push_str(&ps_single_quote(value));
+    }
+    cmd.push_str(
+        "; if (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE } exit 1 } \
+         elseif ($LASTEXITCODE) { exit $LASTEXITCODE }",
+    );
+    cmd
+}
+
+pub(super) fn script_interpreter(path: &Path) -> Option<&'static str> {
+    #[cfg(unix)]
+    let is_exec = {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0)
+    };
+    #[cfg(unix)]
+    let first_line = if is_exec { read_first_line(path) } else { None };
     // On Unix, respect explicit `#!` shebangs on executable scripts directly.
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let is_exec = fs::metadata(path).is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0);
-        if is_exec && read_first_line(path).is_some_and(|l| l.starts_with("#!")) {
-            return None;
-        }
+    if first_line.as_deref().is_some_and(|l| l.starts_with("#!")) {
+        return None;
     }
 
     match path
@@ -693,52 +765,86 @@ fn script_interpreter(path: &Path) -> Option<&'static str> {
         .as_deref()
     {
         Some("sh") => {
-            let is_bash = read_first_line(path).is_some_and(|l| l.contains("bash"));
+            #[cfg(unix)]
+            let line = first_line.or_else(|| read_first_line(path));
+            #[cfg(not(unix))]
+            let line = read_first_line(path);
+            let is_bash = line.is_some_and(|l| l.contains("bash"));
             Some(if is_bash { "bash" } else { "sh" })
         }
-        Some("py") => Some("python3"),
+        Some("py") => {
+            #[cfg(target_os = "windows")]
+            {
+                Some(windows_python_interpreter())
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                Some("python3")
+            }
+        }
         Some("js") => Some("node"),
         #[cfg(target_os = "windows")]
         Some("ps1") => Some("powershell"),
+        #[cfg(unix)]
+        Some("ps1") => Some("pwsh"),
+        // Like a shell, run an executable text file without a shebang with `sh`.
+        #[cfg(unix)]
+        _ if first_line.as_deref().is_some_and(|l| !l.contains('\0')) => Some("sh"),
         _ => None,
     }
 }
 
-fn build_tokio_command(path: &Path, interp: Option<&'static str>) -> Command {
-    let cmd = match interp {
+fn build_tokio_command(path: &Path, interp: Option<&'static str>, arg: Option<&str>) -> Command {
+    let mut cmd = match interp {
         #[cfg(target_os = "windows")]
         Some("powershell") => {
             let mut c = Command::new("powershell");
-            c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]);
-            c.arg(path);
+            c.args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                &ps_script_command(path, arg),
+            ]);
             c
         }
         Some(interp) => {
             let mut c = Command::new(interp);
             c.arg(path);
+            if let Some(value) = arg {
+                c.arg(value);
+            }
             c
         }
-        None => Command::new(path),
+        None => {
+            let mut c = Command::new(path);
+            if let Some(value) = arg {
+                c.arg(value);
+            }
+            c
+        }
     };
+    if let Some(value) = arg {
+        cmd.env("FLETCH_ARG", value);
+    }
+    crate::sanitize_tokio_child_env(&mut cmd);
     #[cfg(target_os = "windows")]
-    let cmd = {
-        let mut cmd = cmd;
-        cmd.creation_flags(crate::CREATE_NO_WINDOW);
-        cmd
-    };
+    cmd.creation_flags(crate::CREATE_NO_WINDOW);
     cmd
 }
 
 #[cfg(unix)]
 fn build_std_command(path: &Path, interp: Option<&'static str>) -> std::process::Command {
-    match interp {
+    let mut cmd = match interp {
         Some(interp) => {
             let mut c = std::process::Command::new(interp);
             c.arg(path);
             c
         }
         None => std::process::Command::new(path),
-    }
+    };
+    crate::sanitize_child_env(&mut cmd);
+    cmd
 }
 
 /// Capture up to `limit` bytes and keep draining remaining output until EOF so

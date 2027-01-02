@@ -7,11 +7,13 @@ pub use provider::{ScriptResultItem, parse_script_results};
 
 #[cfg(unix)]
 pub use runner::stop_running_scripts;
-pub use runner::{StreamingScript, open_script_in_terminal, run_script, spawn_script_stream};
+pub use runner::{
+    StreamingScript, has_running_scripts, open_script_in_terminal, run_script, spawn_script_stream,
+};
 pub use store::{
     create_script, create_script_in, delete_script, delete_script_in, discover_scripts,
     discover_scripts_in, humanize_filename, parse_script_metadata, read_script_body, update_script,
-    update_script_in,
+    update_script_if_unchanged, update_script_in, update_script_in_if_unchanged,
 };
 pub use terminal::{
     TerminalBuffer, apply_terminal_output, looks_like_password_prompt, looks_like_question,
@@ -24,7 +26,7 @@ use std::path::PathBuf;
 
 pub(crate) const MAX_METADATA_LINES: usize = 30;
 pub(crate) const DEFAULT_TIMEOUT_SECS: u64 = 30;
-pub(crate) const MAX_OUTPUT_BYTES: usize = 64 * 1024;
+pub const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_LINE_CHARS: usize = 2_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

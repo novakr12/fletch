@@ -58,7 +58,22 @@ pub(crate) fn backup_corrupt_file(path: &Path) {
     let _ = fs::rename(path, backup);
 }
 
-/// Write bytes to `path` atomically via a unique sibling temporary file.
+/// Load a JSON data file, or start empty. A file that exists but cannot be read
+/// or parsed is moved aside first.
+pub(crate) fn load_json_or_default<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
+    let parsed = match fs::read(path) {
+        Ok(raw) => serde_json::from_slice(&raw).ok(),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return T::default(),
+        Err(_) => None,
+    };
+    parsed.unwrap_or_else(|| {
+        backup_corrupt_file(path);
+        T::default()
+    })
+}
+
+/// Write bytes to `path` atomically via a unique sibling temporary file. When
+/// `path` is a symlink, the file it points to is replaced and the link stays.
 pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_file_atomic_with(path, bytes, |_| {})
 }
@@ -72,6 +87,12 @@ pub(crate) fn write_file_atomic_with(
     bytes: &[u8],
     configure: impl FnOnce(&mut OpenOptions),
 ) -> io::Result<()> {
+    let resolved = if path.is_symlink() {
+        fs::canonicalize(path).ok()
+    } else {
+        None
+    };
+    let path = resolved.as_deref().unwrap_or(path);
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -156,10 +177,125 @@ pub(crate) fn write_file_atomic_with(
     }
 }
 
+#[cfg(unix)]
+const NIX_LD_LIBRARY_PATH_ENV: &str = "FLETCH_NIX_LD_LIBRARY_PATH";
+
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+enum LdLibraryPathAction {
+    Unchanged,
+    Remove,
+    Set(std::ffi::OsString),
+}
+
+#[cfg(unix)]
+fn clean_ld_library_path(
+    current: Option<&std::ffi::OsStr>,
+    nix_prefix: Option<&std::ffi::OsStr>,
+) -> LdLibraryPathAction {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    let Some(nix) = nix_prefix.filter(|v| !v.is_empty()) else {
+        return LdLibraryPathAction::Unchanged;
+    };
+    let Some(cur) = current.filter(|v| !v.is_empty()) else {
+        return LdLibraryPathAction::Remove;
+    };
+
+    let cur_bytes = cur.as_bytes();
+    let nix_bytes = nix.as_bytes();
+
+    if cur_bytes == nix_bytes {
+        return LdLibraryPathAction::Remove;
+    }
+    if let Some(rest) = cur_bytes
+        .strip_prefix(nix_bytes)
+        .and_then(|tail| tail.strip_prefix(b":"))
+    {
+        return if rest.is_empty() {
+            LdLibraryPathAction::Remove
+        } else {
+            LdLibraryPathAction::Set(std::ffi::OsString::from_vec(rest.to_vec()))
+        };
+    }
+
+    // Fallback when another wrapper prepended to LD_LIBRARY_PATH after the Nix wrapper.
+    let nix_parts: Vec<&[u8]> = nix_bytes
+        .split(|&b| b == b':')
+        .filter(|p| !p.is_empty())
+        .collect();
+    let mut kept = Vec::with_capacity(cur_bytes.len());
+    for part in cur_bytes.split(|&b| b == b':') {
+        if !part.is_empty() && !nix_parts.contains(&part) {
+            if !kept.is_empty() {
+                kept.push(b':');
+            }
+            kept.extend_from_slice(part);
+        }
+    }
+    if kept.is_empty() {
+        LdLibraryPathAction::Remove
+    } else {
+        LdLibraryPathAction::Set(std::ffi::OsString::from_vec(kept))
+    }
+}
+
+/// Strip Fletch's Nix runtime `LD_LIBRARY_PATH` entries before spawning a child
+/// process so system apps and user scripts keep their own library search path.
+pub fn sanitize_child_env(cmd: &mut std::process::Command) {
+    #[cfg(unix)]
+    {
+        let Some(nix) = std::env::var_os(NIX_LD_LIBRARY_PATH_ENV) else {
+            return;
+        };
+        let cur = std::env::var_os("LD_LIBRARY_PATH");
+        cmd.env_remove(NIX_LD_LIBRARY_PATH_ENV);
+        match clean_ld_library_path(cur.as_deref(), Some(nix.as_os_str())) {
+            LdLibraryPathAction::Unchanged => {}
+            LdLibraryPathAction::Remove => {
+                cmd.env_remove("LD_LIBRARY_PATH");
+            }
+            LdLibraryPathAction::Set(val) => {
+                cmd.env("LD_LIBRARY_PATH", val);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = cmd;
+    }
+}
+
+/// Async equivalent of [`sanitize_child_env`] for `tokio::process::Command`.
+pub fn sanitize_tokio_child_env(cmd: &mut tokio::process::Command) {
+    #[cfg(unix)]
+    {
+        let Some(nix) = std::env::var_os(NIX_LD_LIBRARY_PATH_ENV) else {
+            return;
+        };
+        let cur = std::env::var_os("LD_LIBRARY_PATH");
+        cmd.env_remove(NIX_LD_LIBRARY_PATH_ENV);
+        match clean_ld_library_path(cur.as_deref(), Some(nix.as_os_str())) {
+            LdLibraryPathAction::Unchanged => {}
+            LdLibraryPathAction::Remove => {
+                cmd.env_remove("LD_LIBRARY_PATH");
+            }
+            LdLibraryPathAction::Set(val) => {
+                cmd.env("LD_LIBRARY_PATH", val);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = cmd;
+    }
+}
+
 /// Spawn a command detached from Fletch with null stdio and reap it in a
 /// lightweight background thread on Unix so it never turns into a zombie.
 #[cfg(not(target_os = "windows"))]
 pub(crate) fn spawn_detached(mut cmd: Command) -> io::Result<()> {
+    sanitize_child_env(&mut cmd);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -253,4 +389,88 @@ pub(crate) fn shell_execute_open(target: &std::ffi::OsStr) -> io::Result<()> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_data_file_with_invalid_utf8_is_moved_aside() {
+        let dir = std::env::temp_dir().join(format!("fletch-bad-utf8-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create dir");
+        let broken = b"{\"items\":[\"\xff\"],\"entries\":{\"\xff\":0}}";
+        let clips = dir.join("clipboard.json");
+        let frecency = dir.join("frecency.json");
+        for path in [&clips, &frecency] {
+            fs::write(path, broken).expect("write");
+        }
+        assert!(
+            clipboard::ClipboardHistory::load_from(&clips)
+                .items
+                .is_empty()
+        );
+        assert!(frecency::FrecencyStore::load_from(&frecency).is_empty());
+        let kept: Vec<_> = fs::read_dir(&dir)
+            .expect("read dir")
+            .map(|e| e.expect("entry").path())
+            .collect();
+        let contents: Vec<_> = kept.iter().map(|p| fs::read(p).expect("read")).collect();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(!kept.contains(&clips) && !kept.contains(&frecency));
+        assert_eq!(contents, [broken, broken]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_through_a_symlink_updates_its_target() {
+        let dir = std::env::temp_dir().join(format!("fletch-symlink-{}", std::process::id()));
+        fs::create_dir_all(dir.join("dotfiles")).expect("create dir");
+        let target = dir.join("dotfiles/config.json");
+        let link = dir.join("config.json");
+        fs::write(&target, "old").expect("write");
+        std::os::unix::fs::symlink("dotfiles/config.json", &link).expect("link");
+        write_file_atomic(&link, b"new").expect("save");
+        let is_link = link.is_symlink();
+        let saved = fs::read_to_string(&target).expect("read");
+        let _ = fs::remove_dir_all(&dir);
+        assert!(is_link);
+        assert_eq!(saved, "new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clean_ld_library_path_strips_only_nix_entries() {
+        use std::ffi::{OsStr, OsString};
+
+        let nix = OsStr::new("/nix/store/a/lib:/nix/store/b/lib");
+        assert_eq!(
+            clean_ld_library_path(Some(OsStr::new("/opt/lib")), None),
+            LdLibraryPathAction::Unchanged
+        );
+        assert_eq!(
+            clean_ld_library_path(Some(nix), Some(nix)),
+            LdLibraryPathAction::Remove
+        );
+        assert_eq!(
+            clean_ld_library_path(
+                Some(OsStr::new(
+                    "/nix/store/a/lib:/nix/store/b/lib:/opt/lib:/usr/local/lib"
+                )),
+                Some(nix),
+            ),
+            LdLibraryPathAction::Set(OsString::from("/opt/lib:/usr/local/lib"))
+        );
+        assert_eq!(
+            clean_ld_library_path(
+                Some(OsStr::new("/custom/lib:/nix/store/a/lib:/nix/store/b/lib")),
+                Some(nix),
+            ),
+            LdLibraryPathAction::Set(OsString::from("/custom/lib"))
+        );
+        assert_eq!(
+            clean_ld_library_path(None, Some(nix)),
+            LdLibraryPathAction::Remove
+        );
+    }
 }

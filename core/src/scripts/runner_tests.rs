@@ -126,6 +126,63 @@ async fn discovers_and_runs_shell_script_with_arg() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn executable_text_without_a_shebang_runs_with_sh() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("fletch-noshebang-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("create dir");
+    let path = dir.join("noshebang");
+    fs::write(&path, "echo \"ok $1\"\n").expect("write script");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let scripts = discover_scripts_in(&dir);
+    let out = run_script(&scripts[0], Some("arg")).await;
+    let _ = fs::remove_dir_all(&dir);
+
+    assert_eq!(out.expect("run script").stdout, "ok arg\n");
+    let binary = std::env::current_exe().expect("test binary");
+    assert_eq!(script_interpreter(&binary), None);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn silent_script_is_tracked_while_running() {
+    let dir = std::env::temp_dir().join(format!("fletch-silent-track-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("create dir");
+    let marker = dir.join("started");
+    let path = dir.join("slow.sh");
+    fs::write(
+        &path,
+        format!("#!/bin/sh\ntouch '{}'\nsleep 0.25\n", marker.display()),
+    )
+    .expect("write script");
+    let script = ScriptCommand {
+        id: "script:slow".to_string(),
+        title: "Slow".to_string(),
+        description: String::new(),
+        mode: ScriptMode::Silent,
+        path,
+        needs_arg: false,
+        timeout_secs: 5,
+    };
+
+    let handle = tokio::spawn(async move { run_script(&script, None).await });
+    for _ in 0..100 {
+        if marker.is_file() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(marker.is_file());
+    assert!(has_running_scripts());
+
+    let out = handle.await.expect("join").expect("run");
+    assert!(out.success);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn streams_script_lines_live() {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -413,4 +470,55 @@ async fn reports_when_a_program_hides_input() {
     }
     let _ = fs::remove_dir_all(&dir);
     assert_eq!(changes, [true, false]);
+}
+
+#[test]
+fn windows_python_prefers_real_installs_over_store_stubs() {
+    let base = std::env::temp_dir().join(format!("fletch-win-py-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let win_dir = base.join("Windows");
+    let py_dir = base.join("Python312");
+    let store_dir = base.join("Microsoft").join("WindowsApps");
+    fs::create_dir_all(&win_dir).expect("win dir");
+    fs::create_dir_all(&py_dir).expect("py dir");
+    fs::create_dir_all(&store_dir).expect("store dir");
+
+    // Store stubs only -> falls back to Store python/python3.
+    fs::write(store_dir.join("python3.exe"), b"").expect("stub");
+    assert_eq!(
+        resolve_windows_python_in(std::slice::from_ref(&store_dir)),
+        "python3"
+    );
+
+    // Real python.exe beats WindowsApps stubs even if WindowsApps comes first in PATH.
+    fs::write(py_dir.join("python.exe"), b"").expect("python.exe");
+    assert_eq!(
+        resolve_windows_python_in(&[store_dir.clone(), py_dir.clone()]),
+        "python"
+    );
+
+    // py.exe launcher is preferred when installed.
+    fs::write(win_dir.join("py.exe"), b"").expect("py.exe");
+    assert_eq!(
+        resolve_windows_python_in(&[store_dir, py_dir, win_dir]),
+        "py"
+    );
+
+    assert_eq!(resolve_windows_python_in(&[]), "python");
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn ps_script_command_forces_utf8_escapes_quotes_and_propagates_exit_code() {
+    let cmd = ps_script_command(
+        Path::new(r"C:\Users\Željko's\run.ps1"),
+        Some("it's $env:PATH; rm"),
+    );
+    assert!(cmd.contains("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8"));
+    assert!(cmd.contains("$OutputEncoding = [System.Text.Encoding]::UTF8"));
+    assert!(cmd.contains(r"& 'C:\Users\Željko''s\run.ps1' 'it''s $env:PATH; rm'"));
+    assert!(cmd.contains("$LASTEXITCODE"));
+
+    let no_arg = ps_script_command(Path::new(r"C:\scripts\test.ps1"), None);
+    assert!(no_arg.contains(r"& 'C:\scripts\test.ps1';"));
 }

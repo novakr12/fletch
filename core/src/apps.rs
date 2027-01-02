@@ -20,7 +20,32 @@ pub struct AppEntry {
     pub icon_path: Option<PathBuf>,
     pub keywords: Vec<String>,
     pub terminal: bool,
+    pub working_dir: Option<PathBuf>,
     pub desktop_path: PathBuf,
+}
+
+/// Undo the desktop entry string escapes (`\s`, `\n`, `\t`, `\r`, `\\`), keeping unknown ones as written.
+fn unescape_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('s') => out.push(' '),
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('\\') => out.push('\\'),
+            other => {
+                out.push('\\');
+                out.extend(other);
+            }
+        }
+    }
+    out
 }
 
 /// Parse an XDG `.desktop` file into an `AppEntry`.
@@ -42,6 +67,7 @@ fn parse_desktop_entry_inner(
     let mut icon: Option<String> = None;
     let mut keywords: Vec<String> = Vec::new();
     let mut terminal = false;
+    let mut working_dir: Option<PathBuf> = None;
     let mut no_display = false;
     let mut hidden = false;
 
@@ -67,17 +93,18 @@ fn parse_desktop_entry_inner(
         let value = value.trim();
         match key {
             "Type" => entry_type = Some(value.to_string()),
-            "Name" => name = Some(value.to_string()),
-            "Comment" => comment = Some(value.to_string()),
-            "GenericName" => generic_name = Some(value.to_string()),
-            "Exec" => exec = Some(value.to_string()),
-            "Icon" if !value.is_empty() => icon = Some(value.to_string()),
+            "Name" => name = Some(unescape_value(value)),
+            "Comment" => comment = Some(unescape_value(value)),
+            "GenericName" => generic_name = Some(unescape_value(value)),
+            "Exec" => exec = Some(unescape_value(value)),
+            "Icon" if !value.is_empty() => icon = Some(unescape_value(value)),
+            "Path" if !value.is_empty() => working_dir = Some(unescape_value(value).into()),
             "Keywords" => {
                 keywords = value
                     .split(';')
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
+                    .map(unescape_value)
                     .collect();
             }
             "Terminal" => terminal = value.eq_ignore_ascii_case("true"),
@@ -118,6 +145,7 @@ fn parse_desktop_entry_inner(
         icon_path,
         keywords,
         terminal,
+        working_dir,
         desktop_path: desktop_path.to_path_buf(),
     })
 }
@@ -153,10 +181,10 @@ pub fn split_exec_args(exec: &str) -> Vec<String> {
                     quoted_has_content = false;
                 }
                 '\\' => {
-                    if let Some(escaped) = chars.next() {
-                        current.push(escaped);
-                        quoted_has_content = true;
-                    }
+                    // Inside quotes only these four are escapable, so `"C:\foo"` keeps its backslash.
+                    let escaped = chars.next_if(|c| matches!(c, '"' | '`' | '$' | '\\'));
+                    current.push(escaped.unwrap_or('\\'));
+                    quoted_has_content = true;
                 }
                 '%' => match chars.peek().copied() {
                     Some('%') => {
@@ -572,6 +600,7 @@ pub fn discover_apps() -> Vec<AppEntry> {
                     icon_path: None,
                     keywords: Vec::new(),
                     terminal: false,
+                    working_dir: None,
                     desktop_path: path.to_path_buf(),
                 });
             }
@@ -628,33 +657,54 @@ fn walk_desktop_files(root: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// Run a command in the user's terminal emulator.
 #[cfg(not(target_os = "windows"))]
-pub(crate) fn open_in_terminal<S: AsRef<OsStr>>(argv: &[S]) -> io::Result<()> {
-    if let Ok(term) = std::env::var("TERMINAL")
-        && !term.trim().is_empty()
-    {
-        let mut cmd = Command::new(term.trim());
-        cmd.arg("-e").args(argv);
-        if crate::spawn_detached(cmd).is_ok() {
+const FALLBACK_TERMINALS: &[&str] = &[
+    "xdg-terminal-exec",
+    "ghostty",
+    "kitty",
+    "alacritty",
+    "foot",
+    "wezterm",
+    "gnome-terminal",
+    "konsole",
+    "xfce4-terminal",
+    "xterm",
+];
+
+#[cfg(not(target_os = "windows"))]
+fn terminal_exec_flags(term: &str) -> &'static [&'static str] {
+    let name = Path::new(term)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or(term);
+    match name {
+        "xdg-terminal-exec" => &[],
+        "wezterm" => &["start", "--"],
+        "kitty" | "foot" | "footclient" | "gnome-terminal" | "kgx" | "ptyxis" => &["--"],
+        "xfce4-terminal" | "terminator" | "mate-terminal" => &["-x"],
+        _ => &["-e"],
+    }
+}
+
+/// Run a command in the user's terminal emulator, started in `dir` when given.
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn open_in_terminal<S: AsRef<OsStr>>(argv: &[S], dir: Option<&Path>) -> io::Result<()> {
+    let spawn = |term: &str| {
+        let mut cmd = Command::new(term);
+        cmd.args(terminal_exec_flags(term)).args(argv);
+        if let Some(dir) = dir {
+            cmd.current_dir(dir);
+        }
+        crate::spawn_detached(cmd)
+    };
+    if let Ok(term) = std::env::var("TERMINAL") {
+        let term = term.trim();
+        if !term.is_empty() && spawn(term).is_ok() {
             return Ok(());
         }
     }
-    let terminals: [(&str, &[&str]); 9] = [
-        ("xdg-terminal-exec", &[]),
-        ("ghostty", &["-e"]),
-        ("kitty", &["--"]),
-        ("alacritty", &["-e"]),
-        ("foot", &["--"]),
-        ("wezterm", &["start", "--"]),
-        ("gnome-terminal", &["--"]),
-        ("konsole", &["-e"]),
-        ("xterm", &["-e"]),
-    ];
-    for (term, flag) in terminals {
-        let mut cmd = Command::new(term);
-        cmd.args(flag).args(argv);
-        if crate::spawn_detached(cmd).is_ok() {
+    for term in FALLBACK_TERMINALS {
+        if spawn(term).is_ok() {
             return Ok(());
         }
     }
@@ -681,12 +731,17 @@ pub fn launch_app(app: &AppEntry) -> io::Result<()> {
             ));
         };
 
+        // A stale Path= would make the spawn fail, so it is ignored.
+        let dir = app.working_dir.as_deref().filter(|dir| dir.is_dir());
         if app.terminal {
-            return open_in_terminal(&argv);
+            return open_in_terminal(&argv, dir);
         }
 
         let mut cmd = Command::new(program);
         cmd.args(args);
+        if let Some(dir) = dir {
+            cmd.current_dir(dir);
+        }
         crate::spawn_detached(cmd)
     }
 }
@@ -750,6 +805,55 @@ Exec=/usr/bin/code --new-window %F
             split_exec_args(r#"/usr/bin/app "%U""#),
             vec!["/usr/bin/app"]
         );
+        assert_eq!(
+            split_exec_args(r#"wine "C:\foo\\bar \"x\"""#),
+            vec!["wine", r#"C:\foo\bar "x""#]
+        );
+    }
+
+    #[test]
+    fn string_escapes_are_undone_before_the_exec_line_is_split() {
+        let content = r#"
+[Desktop Entry]
+Type=Application
+Name=Foo\sBar
+Exec=env "WINEPREFIX=/home/u/.wine" wine C:\\\\ProgramData\\\\Start\\ Menu\\\\Foo.lnk
+"#;
+        let app = parse_desktop_entry(content, Path::new("foo.desktop")).expect("should parse");
+        assert_eq!(app.name, "Foo Bar");
+        assert_eq!(
+            split_exec_args(&app.exec),
+            vec![
+                "env",
+                "WINEPREFIX=/home/u/.wine",
+                "wine",
+                r"C:\ProgramData\Start Menu\Foo.lnk"
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apps_start_in_their_path_folder() {
+        let dir = std::env::temp_dir().join(format!("fletch-app-path-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create dir");
+        fs::write(dir.join("start.sh"), "echo ok > started\n").expect("write script");
+        let entry = |path: &Path| {
+            let content = format!(
+                "[Desktop Entry]\nType=Application\nName=Game\nExec=sh start.sh\nPath={}\n",
+                path.display()
+            );
+            parse_desktop_entry(&content, Path::new("game.desktop")).expect("should parse")
+        };
+        launch_app(&entry(&dir)).expect("launch");
+        let started = (0..500).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            dir.join("started").is_file()
+        });
+        let missing = launch_app(&entry(&dir.join("gone")));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(started);
+        assert!(missing.is_ok());
     }
 
     #[test]
@@ -794,5 +898,24 @@ Exec=/usr/bin/code --new-window %F
         assert_ne!(with_nested, after_remove);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn terminal_exec_flags_match_known_emulators_by_basename() {
+        assert_eq!(terminal_exec_flags("gnome-terminal"), &["--"]);
+        assert_eq!(terminal_exec_flags("/usr/bin/gnome-terminal"), &["--"]);
+        assert_eq!(terminal_exec_flags("kgx"), &["--"]);
+        assert_eq!(terminal_exec_flags("ptyxis"), &["--"]);
+        assert_eq!(terminal_exec_flags("kitty"), &["--"]);
+        assert_eq!(terminal_exec_flags("foot"), &["--"]);
+        assert_eq!(terminal_exec_flags("xfce4-terminal"), &["-x"]);
+        assert_eq!(terminal_exec_flags("/usr/bin/xfce4-terminal"), &["-x"]);
+        assert_eq!(terminal_exec_flags("terminator"), &["-x"]);
+        assert_eq!(terminal_exec_flags("mate-terminal"), &["-x"]);
+        assert_eq!(terminal_exec_flags("wezterm"), &["start", "--"]);
+        assert_eq!(terminal_exec_flags("xdg-terminal-exec"), &[] as &[&str]);
+        assert_eq!(terminal_exec_flags("alacritty"), &["-e"]);
+        assert_eq!(terminal_exec_flags("/opt/custom-term"), &["-e"]);
     }
 }

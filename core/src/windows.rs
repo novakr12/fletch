@@ -1,4 +1,5 @@
 use serde_json::Value;
+use std::collections::HashMap;
 use std::io;
 #[cfg(target_os = "linux")]
 use std::process::{Command, Stdio};
@@ -174,11 +175,50 @@ fn collect_sway_nodes(node: &Value, workspace: Option<&str>, out: &mut Vec<Windo
     }
 }
 
+fn parse_niri_workspaces(json: &str) -> HashMap<u64, String> {
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(json) else {
+        return HashMap::new();
+    };
+    let mut map = HashMap::with_capacity(items.len());
+    for item in items {
+        let Some(id) = item.get("id").and_then(Value::as_u64) else {
+            continue;
+        };
+        let label = item
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                item.get("idx")
+                    .and_then(Value::as_u64)
+                    .map(|idx| idx.to_string())
+            });
+        if let Some(label) = label {
+            map.insert(id, label);
+        }
+    }
+    map
+}
+
 /// Parse JSON output from `niri msg --json windows`.
 pub fn parse_niri_windows(json: &str) -> Vec<WindowEntry> {
+    parse_niri_windows_with_workspaces(json, None)
+}
+
+/// Parse JSON output from `niri msg --json windows`, resolving each window's
+/// internal `workspace_id` against `niri msg --json workspaces` when provided.
+pub fn parse_niri_windows_with_workspaces(
+    json: &str,
+    workspaces_json: Option<&str>,
+) -> Vec<WindowEntry> {
     let Ok(Value::Array(items)) = serde_json::from_str::<Value>(json) else {
         return Vec::new();
     };
+    let workspace_map = workspaces_json
+        .map(parse_niri_workspaces)
+        .unwrap_or_default();
     let mut windows = Vec::new();
     for item in items {
         let Some(id) = item.get("id").and_then(Value::as_u64) else {
@@ -197,10 +237,12 @@ pub fn parse_niri_windows(json: &str) -> Vec<WindowEntry> {
         if app_class == SELF_APP_ID || (title.is_empty() && app_class.is_empty()) {
             continue;
         }
-        let workspace = item
-            .get("workspace_id")
-            .and_then(Value::as_u64)
-            .map(|w| w.to_string());
+        let workspace = item.get("workspace_id").and_then(Value::as_u64).map(|w| {
+            workspace_map
+                .get(&w)
+                .cloned()
+                .unwrap_or_else(|| w.to_string())
+        });
         windows.push(WindowEntry {
             id: id.to_string(),
             title: if title.is_empty() {
@@ -216,31 +258,103 @@ pub fn parse_niri_windows(json: &str) -> Vec<WindowEntry> {
     windows
 }
 
+fn split_first_token(s: &str) -> Option<(&str, &str)> {
+    let s = s.trim_start();
+    if s.is_empty() {
+        return None;
+    }
+    match s.find(char::is_whitespace) {
+        Some(idx) => Some((&s[..idx], &s[idx..])),
+        None => Some((s, "")),
+    }
+}
+
+fn split_wmctrl_class_and_title<'a>(
+    rest: &'a str,
+    hostname: Option<&str>,
+) -> Option<(&'a str, &'a str)> {
+    if let Some(host) = hostname.filter(|h| !h.is_empty()) {
+        let mut chars = rest.char_indices().peekable();
+        // WM_CLASS always has at least one token before the hostname column.
+        while chars.next_if(|(_, c)| !c.is_whitespace()).is_some() {}
+        while let Some(&(ws_start, _)) = chars.peek() {
+            while chars.next_if(|(_, c)| c.is_whitespace()).is_some() {}
+            let Some(&(tok_start, _)) = chars.peek() else {
+                break;
+            };
+            while chars.next_if(|(_, c)| !c.is_whitespace()).is_some() {}
+            let tok_end = chars.peek().map_or(rest.len(), |&(i, _)| i);
+            if &rest[tok_start..tok_end] == host {
+                let wm_class = rest[..ws_start].trim_end();
+                let title = rest[tok_end..].trim_start();
+                return Some((wm_class, title));
+            }
+        }
+    }
+    let (wm_class, after_class) = split_first_token(rest)?;
+    let (_host, after_host) = split_first_token(after_class)?;
+    Some((wm_class, after_host.trim_start()))
+}
+
+#[cfg(target_os = "linux")]
+fn current_hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let host = std::str::from_utf8(&buf[..len]).ok()?.trim();
+    (!host.is_empty()).then(|| host.to_string())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn current_hostname() -> Option<String> {
+    None
+}
+
 /// Parse text output from `wmctrl -lx`.
 pub fn parse_wmctrl_list(output: &str) -> Vec<WindowEntry> {
+    parse_wmctrl_list_with_host(output, current_hostname().as_deref())
+}
+
+/// Parse text output from `wmctrl -lx`, using `hostname` to locate the host
+/// column when `WM_CLASS` contains spaces.
+pub fn parse_wmctrl_list_with_host(output: &str, hostname: Option<&str>) -> Vec<WindowEntry> {
     let mut windows = Vec::new();
     for line in output.lines() {
-        let mut parts = line.split_whitespace();
-        let Some(id) = parts.next() else {
+        let Some((id, after_id)) = split_first_token(line) else {
             continue;
         };
-        let Some(desktop) = parts.next() else {
+        let Some((desktop, after_desktop)) = split_first_token(after_id) else {
             continue;
         };
-        let Some(wm_class) = parts.next() else {
+        let rest = after_desktop.trim_start();
+        if rest.is_empty() {
+            continue;
+        }
+        let Some((wm_class, title_str)) = split_wmctrl_class_and_title(rest, hostname) else {
             continue;
         };
-        let Some(_host) = parts.next() else {
-            continue;
-        };
-        let title = parts.collect::<Vec<&str>>().join(" ");
-        let app_class = wm_class.rsplit('.').next().unwrap_or(wm_class).to_string();
+        let title = title_str.to_string();
+        let app_class = wm_class
+            .rsplit('.')
+            .next()
+            .unwrap_or(wm_class)
+            .trim()
+            .to_string();
         if app_class.eq_ignore_ascii_case("fletch")
             || app_class == SELF_APP_ID
             || (title.is_empty() && app_class.is_empty())
         {
             continue;
         }
+        let workspace = if desktop == "-1" {
+            None
+        } else if let Ok(n) = desktop.parse::<u64>() {
+            Some((n + 1).to_string())
+        } else {
+            Some(desktop.to_string())
+        };
         windows.push(WindowEntry {
             id: id.to_string(),
             title: if title.is_empty() {
@@ -249,7 +363,7 @@ pub fn parse_wmctrl_list(output: &str) -> Vec<WindowEntry> {
                 title
             },
             app_class,
-            workspace: (desktop != "-1").then(|| desktop.to_string()),
+            workspace,
             backend: WindowBackend::X11,
         });
     }
@@ -280,12 +394,13 @@ pub fn list_windows() -> Vec<WindowEntry> {
         if std::env::var_os("NIRI_SOCKET").is_some()
             && let Some(out) = run_stdout("niri", &["msg", "--json", "windows"])
         {
-            return parse_niri_windows(&out);
+            let workspaces = run_stdout("niri", &["msg", "--json", "workspaces"]);
+            return parse_niri_windows_with_workspaces(&out, workspaces.as_deref());
         }
         if std::env::var_os("DISPLAY").is_some()
             && let Some(out) = run_stdout("wmctrl", &["-lx"])
         {
-            return parse_wmctrl_list(&out);
+            return parse_wmctrl_list_with_host(&out, current_hostname().as_deref());
         }
         Vec::new()
     }
@@ -303,7 +418,9 @@ pub fn list_windows() -> Vec<WindowEntry> {
 
 #[cfg(target_os = "linux")]
 fn run_focus(program: &str, args: &[&str]) -> io::Result<()> {
-    let status = Command::new(program)
+    let mut cmd = Command::new(program);
+    crate::sanitize_child_env(&mut cmd);
+    let status = cmd
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -347,7 +464,9 @@ pub fn focus_window(win: &WindowEntry) -> io::Result<()> {
 
 #[cfg(target_os = "linux")]
 fn run_stdout(program: &str, args: &[&str]) -> Option<String> {
-    let output = Command::new(program).args(args).output().ok()?;
+    let mut cmd = Command::new(program);
+    crate::sanitize_child_env(&mut cmd);
+    let output = cmd.args(args).output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -521,24 +640,37 @@ mod tests {
     #[test]
     fn parses_niri_windows() {
         let json = r#"[
-            {"id":7,"title":"Cargo.toml - Helix","app_id":"foot","workspace_id":3}
+            {"id":7,"title":"Cargo.toml - Helix","app_id":"foot","workspace_id":17},
+            {"id":8,"title":"Browser","app_id":"firefox","workspace_id":23}
         ]"#;
-        let wins = parse_niri_windows(json);
-        assert_eq!(wins.len(), 1);
+        let workspaces = r#"[
+            {"id":17,"idx":2,"name":null},
+            {"id":23,"idx":3,"name":"web"}
+        ]"#;
+        let wins = parse_niri_windows_with_workspaces(json, Some(workspaces));
+        assert_eq!(wins.len(), 2);
         assert_eq!(wins[0].id, "7");
-        assert_eq!(wins[0].workspace.as_deref(), Some("3"));
+        assert_eq!(wins[0].workspace.as_deref(), Some("2"));
+        assert_eq!(wins[1].workspace.as_deref(), Some("web"));
         assert_eq!(wins[0].backend, WindowBackend::Niri);
+
+        let fallback = parse_niri_windows(json);
+        assert_eq!(fallback[0].workspace.as_deref(), Some("17"));
     }
 
     #[test]
     fn parses_wmctrl_list() {
         let text = "0x03600003  0 code.Code host-pc main.rs - Visual Studio Code\n\
-                    0x04000001 -1 panel.Panel host-pc Top Panel\n";
-        let wins = parse_wmctrl_list(text);
-        assert_eq!(wins.len(), 2);
+                    0x04000001 -1 panel.Panel host-pc Top Panel\n\
+                    0x05000002  2 code - oss.Code - OSS host-pc app.rs - Code\n";
+        let wins = parse_wmctrl_list_with_host(text, Some("host-pc"));
+        assert_eq!(wins.len(), 3);
         assert_eq!(wins[0].app_class, "Code");
         assert_eq!(wins[0].title, "main.rs - Visual Studio Code");
-        assert_eq!(wins[0].workspace.as_deref(), Some("0"));
+        assert_eq!(wins[0].workspace.as_deref(), Some("1"));
         assert_eq!(wins[1].workspace, None);
+        assert_eq!(wins[2].app_class, "Code - OSS");
+        assert_eq!(wins[2].title, "app.rs - Code");
+        assert_eq!(wins[2].workspace.as_deref(), Some("3"));
     }
 }
