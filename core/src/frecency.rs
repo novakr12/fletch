@@ -2,7 +2,6 @@ use crate::config::data_dir;
 use crate::{now_unix_secs, write_file_atomic};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -32,16 +31,7 @@ impl FrecencyStore {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        let Ok(raw) = fs::read_to_string(path) else {
-            return Self::default();
-        };
-        match serde_json::from_str(&raw) {
-            Ok(store) => store,
-            Err(_) => {
-                crate::backup_corrupt_file(path);
-                Self::default()
-            }
-        }
+        crate::load_json_or_default(path)
     }
 
     pub fn save_to(&self, path: &Path) -> io::Result<()> {
@@ -113,6 +103,7 @@ impl FrecencyStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn half_life_decay_and_recency_bonus() {

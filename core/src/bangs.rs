@@ -67,7 +67,10 @@ pub fn builtin_bangs() -> Vec<WebBang> {
 }
 
 fn encode_query(query: &str) -> String {
-    form_urlencoded::byte_serialize(query.as_bytes()).collect()
+    // `+` only means a space in the query string, `%20` also works in the path.
+    form_urlencoded::byte_serialize(query.as_bytes())
+        .collect::<String>()
+        .replace('+', "%20")
 }
 
 fn origin_url(template: &str) -> String {
@@ -202,7 +205,7 @@ mod tests {
         assert_eq!(builtin_bangs().len(), 12);
         let m = match_bang("!g rust iced 0.14", &[]).expect("google bang");
         assert_eq!(m.name, "Google");
-        assert_eq!(m.url, "https://www.google.com/search?q=rust+iced+0.14");
+        assert_eq!(m.url, "https://www.google.com/search?q=rust%20iced%200.14");
 
         let bare = match_bang("!gh", &[]).expect("bare gh");
         assert_eq!(bare.url, "https://github.com/");
@@ -217,7 +220,21 @@ mod tests {
         }];
         let m = match_bang("!G hello world", &custom).expect("override");
         assert_eq!(m.name, "Custom Search");
-        assert_eq!(m.url, "https://search.local/?q=hello+world");
+        assert_eq!(m.url, "https://search.local/?q=hello%20world");
+    }
+
+    #[test]
+    fn a_query_in_the_url_path_keeps_its_spaces_and_plus_signs() {
+        let custom = vec![WebBang {
+            trigger: "!d".to_string(),
+            name: "Wiktionary".to_string(),
+            url_template: "https://en.wiktionary.org/wiki/{query}".to_string(),
+        }];
+        let m = match_bang("!d ice cream c++", &custom).expect("path bang");
+        assert_eq!(
+            m.url,
+            "https://en.wiktionary.org/wiki/ice%20cream%20c%2B%2B"
+        );
     }
 
     #[test]

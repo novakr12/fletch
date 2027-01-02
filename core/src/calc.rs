@@ -35,18 +35,27 @@ pub fn evaluate(query: &str) -> Option<InstantResult> {
     eval_math(trimmed)
 }
 
+/// Turn a result into zero when it is only rounding noise next to `scale`, the
+/// size of the numbers it was computed from.
+fn drop_noise(value: f64, scale: f64) -> f64 {
+    if value.abs() < 1e-12 && value.abs() <= 1e-14 * scale.abs() {
+        0.0
+    } else {
+        value
+    }
+}
+
 fn format_number(value: f64) -> String {
     if !value.is_finite() {
         return value.to_string();
     }
-    let clean = if value.abs() < 1e-12 { 0.0 } else { value };
-    let abs = clean.abs();
+    let abs = value.abs();
     if abs > MAX_EXACT_INTEGER || (abs > 0.0 && abs < 1e-6) {
-        let s = format!("{clean:.6e}");
+        let s = format!("{value:.6e}");
         return s;
     }
     let places = if abs >= 1e12 { 3 } else { 8 };
-    let formatted = format!("{clean:.places$}");
+    let formatted = format!("{value:.places$}");
     let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
     if trimmed == "-0" || trimmed.is_empty() {
         "0".to_string()
@@ -512,7 +521,7 @@ fn eval_unit_conversion(input: &str) -> Option<InstantResult> {
     }
 
     let converted = if from.category == UnitCategory::Temp {
-        convert_temperature(value, from.to_base, to.to_base)
+        drop_noise(convert_temperature(value, from.to_base, to.to_base), 273.15)
     } else {
         value * from.to_base / to.to_base
     };
@@ -752,19 +761,20 @@ impl Parser {
 
     fn parse_expr(&mut self) -> Option<f64> {
         let mut left = self.parse_term()?;
+        let mut scale = left.abs();
         while let Some(tok) = self.peek() {
-            match tok {
-                Token::Plus => {
-                    self.pos += 1;
-                    self.interesting = true;
-                    left += self.parse_addend(left)?;
-                }
-                Token::Minus => {
-                    self.pos += 1;
-                    self.interesting = true;
-                    left -= self.parse_addend(left)?;
-                }
+            let sign = match tok {
+                Token::Plus => 1.0,
+                Token::Minus => -1.0,
                 _ => break,
+            };
+            self.pos += 1;
+            self.interesting = true;
+            let addend = self.parse_addend(left)?;
+            scale = scale.max(left.abs()).max(addend.abs());
+            left = drop_noise(left + sign * addend, scale);
+            if left == 0.0 {
+                scale = 0.0;
             }
         }
         Some(left)
@@ -903,9 +913,9 @@ fn eval_function(name: &str, x: f64) -> Option<f64> {
     let val = match name {
         "sqrt" => x.sqrt(),
         "abs" => x.abs(),
-        "sin" => x.sin(),
-        "cos" => x.cos(),
-        "tan" => x.tan(),
+        "sin" => drop_noise(x.sin(), x),
+        "cos" => drop_noise(x.cos(), x),
+        "tan" => drop_noise(x.tan(), x),
         "asin" => x.asin(),
         "acos" => x.acos(),
         "atan" => x.atan(),
@@ -987,6 +997,28 @@ mod tests {
         assert_eq!(evaluate("6 ÷ 2").expect("utf8 div").display, "3");
         assert!(evaluate("שלום").is_none());
         assert!(evaluate("1 / 0").is_none());
+    }
+
+    #[test]
+    fn tiny_results_are_kept_but_rounding_noise_is_zero() {
+        for (query, display) in [
+            ("6.626e-34 * 3e8", "1.987800e-25"),
+            ("1.6e-19*2", "3.200000e-19"),
+            ("1.6e-19 + 1.6e-19", "3.200000e-19"),
+            ("1 - 1 + 1e-19", "1.000000e-19"),
+            ("sin(1e-15)", "1.000000e-15"),
+            ("1 byte to pb", "1.000000e-15 PB"),
+            ("0.1 + 0.2 - 0.3", "0"),
+            ("10000.1 - 10000 - 0.1", "0"),
+            ("sqrt(2) * sqrt(2) - 2", "0"),
+            ("sin(pi)", "0"),
+            ("cos(pi / 2)", "0"),
+            ("tan(100 * pi)", "0"),
+            ("-459.67 f to k", "0 K"),
+            ("1e15 - 999999999999999", "1"),
+        ] {
+            assert_eq!(evaluate(query).expect(query).display, display, "{query}");
+        }
     }
 
     #[test]

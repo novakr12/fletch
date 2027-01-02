@@ -1,5 +1,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc::UnboundedSender;
@@ -7,6 +9,51 @@ use tokio::sync::mpsc::UnboundedSender;
 const MAX_IPC_LINE_BYTES: u64 = 256;
 const IPC_IO_TIMEOUT: Duration = Duration::from_secs(2);
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+
+#[cfg(target_os = "linux")]
+static OWNED_SOCKET: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+#[cfg(target_os = "windows")]
+static OWNED_PORT_FILE: Mutex<Option<(PathBuf, String)>> = Mutex::new(None);
+
+fn verify_reply(cmd: IpcCommand, raw_reply: &str) -> io::Result<String> {
+    let reply = raw_reply.trim();
+    let expected = if cmd == IpcCommand::Ping {
+        "pong"
+    } else {
+        "ok"
+    };
+    if reply == expected {
+        Ok(reply.to_string())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected IPC reply: {reply:?}"),
+        ))
+    }
+}
+
+/// Remove the IPC socket or port file owned by this daemon instance on shutdown.
+pub fn cleanup_server() {
+    #[cfg(target_os = "linux")]
+    if let Some(path) = OWNED_SOCKET
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+    {
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[cfg(target_os = "windows")]
+    if let Some((path, expected)) = OWNED_PORT_FILE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+        && std::fs::read_to_string(&path).ok().as_deref() == Some(expected.as_str())
+    {
+        let _ = std::fs::remove_file(path);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IpcCommand {
@@ -164,6 +211,7 @@ pub async fn serve(path: PathBuf, tx: UnboundedSender<IpcCommand>) -> io::Result
 
     let listener = UnixListener::bind(&path)?;
     let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    *OWNED_SOCKET.lock().unwrap_or_else(PoisonError::into_inner) = Some(path);
 
     loop {
         match listener.accept().await {
@@ -200,7 +248,7 @@ pub async fn send_command_to_socket(path: &Path, cmd: IpcCommand) -> io::Result<
     let _ = tokio::time::timeout(IPC_IO_TIMEOUT, reader.read_line(&mut reply))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC read timed out"))??;
-    Ok(reply.trim().to_string())
+    verify_reply(cmd, &reply)
 }
 
 #[cfg(target_os = "windows")]
@@ -224,6 +272,9 @@ pub async fn serve(port_file: PathBuf, tx: UnboundedSender<IpcCommand>) -> io::R
     let token = Arc::new(generate_auth_token());
     let contents = format!("{port}:{token}");
     crate::write_file_atomic(&port_file, contents.as_bytes())?;
+    *OWNED_PORT_FILE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some((port_file, contents));
 
     loop {
         match listener.accept().await {
@@ -270,7 +321,7 @@ pub async fn send_command_to_port(port_file: &Path, cmd: IpcCommand) -> io::Resu
     let _ = tokio::time::timeout(IPC_IO_TIMEOUT, reader.read_line(&mut reply))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC read timed out"))??;
-    Ok(reply.trim().to_string())
+    verify_reply(cmd, &reply)
 }
 
 pub async fn send_command(cmd: IpcCommand) -> io::Result<String> {
@@ -321,6 +372,61 @@ mod tests {
         assert!(!constant_time_eq(tok.as_bytes(), b"wrong"));
     }
 
+    #[test]
+    fn verify_reply_rejects_empty_and_foreign_banners() {
+        assert_eq!(
+            verify_reply(IpcCommand::Ping, "pong\n").expect("pong"),
+            "pong"
+        );
+        assert_eq!(verify_reply(IpcCommand::Toggle, "ok\n").expect("ok"), "ok");
+        assert!(verify_reply(IpcCommand::Ping, "").is_err());
+        assert!(verify_reply(IpcCommand::Ping, "ok\n").is_err());
+        assert!(verify_reply(IpcCommand::Toggle, "pong\n").is_err());
+        assert!(verify_reply(IpcCommand::Ping, "HTTP/1.1 400 Bad Request\r\n").is_err());
+        assert!(verify_reply(IpcCommand::Toggle, "SSH-2.0-OpenSSH_9.9\r\n").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn socket_client_rejects_eof_and_foreign_replies() {
+        use tokio::net::UnixListener;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let sock = std::env::temp_dir().join(format!(
+            "fletch-ipc-foreign-{}-{nanos}.sock",
+            std::process::id()
+        ));
+        let listener = UnixListener::bind(&sock).expect("bind mock listener");
+        let server = tokio::spawn(async move {
+            // First connection reads the command and closes immediately (empty EOF).
+            let (mut stream, _) = listener.accept().await.expect("accept eof");
+            let mut buf = [0u8; 64];
+            let _ = stream.read(&mut buf).await;
+            let _ = stream.shutdown().await;
+            // Second connection reads the command and replies with an HTTP banner.
+            let (mut stream, _) = listener.accept().await.expect("accept http");
+            let _ = stream.read(&mut buf).await;
+            let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n").await;
+            let _ = stream.shutdown().await;
+        });
+
+        let eof_err = send_command_to_socket(&sock, IpcCommand::Ping)
+            .await
+            .expect_err("empty EOF must fail");
+        assert_eq!(eof_err.kind(), io::ErrorKind::InvalidData);
+
+        let http_err = send_command_to_socket(&sock, IpcCommand::Ping)
+            .await
+            .expect_err("foreign banner must fail");
+        assert_eq!(http_err.kind(), io::ErrorKind::InvalidData);
+
+        server.await.expect("join mock server");
+        let _ = std::fs::remove_file(&sock);
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn unix_socket_round_trip_and_stale_cleanup() {
@@ -357,6 +463,7 @@ mod tests {
         assert_eq!(rx.recv().await, Some(IpcCommand::Toggle));
 
         server.abort();
-        let _ = std::fs::remove_file(&sock);
+        cleanup_server();
+        assert!(!sock.exists());
     }
 }

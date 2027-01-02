@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -13,13 +14,45 @@ const MAX_INDEX_DEPTH: usize = 8;
 const IGNORED_DIRS: &[&str] = &["node_modules", "target", "build", "dist", "__pycache__"];
 const FILE_INDEX_CACHE_VERSION: u32 = 1;
 
-/// Modification times (nanoseconds since the Unix epoch) of the directories a
-/// walk visited.
-type DirMtimes = Vec<(PathBuf, u64)>;
+/// A directory a walk visited and its modification time (nanoseconds since the
+/// Unix epoch).
+#[derive(Debug, Serialize, Deserialize)]
+struct DirMtime(#[serde(with = "any_path")] PathBuf, u64);
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct StoredPath(#[serde(with = "any_path")] PathBuf);
+
+/// Stores paths as plain strings, and the rare path that is not valid Unicode in
+/// serde's `OsString` form, because serde refuses to serialize it as a `PathBuf`.
+mod any_path {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+        match path.to_str() {
+            Some(text) => text.serialize(serializer),
+            None => path.as_os_str().serialize(serializer),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<PathBuf, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Stored {
+            Text(PathBuf),
+            Raw(OsString),
+        }
+        Ok(match Stored::deserialize(deserializer)? {
+            Stored::Text(path) => path,
+            Stored::Raw(raw) => raw.into(),
+        })
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileEntry {
     pub name: String,
+    #[serde(with = "any_path")]
     pub path: PathBuf,
     pub parent_display: String,
     pub is_dir: bool,
@@ -32,9 +65,9 @@ pub struct FileEntry {
 #[derive(Debug, Serialize, Deserialize)]
 struct FileIndexCache {
     version: u32,
-    roots: Vec<PathBuf>,
+    roots: Vec<StoredPath>,
     max_files: usize,
-    dir_mtimes: DirMtimes,
+    dir_mtimes: Vec<DirMtime>,
     entries: Vec<FileEntry>,
 }
 
@@ -91,7 +124,7 @@ fn write_index_cache(cache_path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// A cache is fresh only when it was written for the same roots and cap, and
 /// every directory it recorded still carries the modification time it saw.
-fn cache_is_fresh(cache: &FileIndexCache, roots: &[PathBuf], max_files: usize) -> bool {
+fn cache_is_fresh(cache: &FileIndexCache, roots: &[StoredPath], max_files: usize) -> bool {
     if cache.version != FILE_INDEX_CACHE_VERSION
         || cache.roots.as_slice() != roots
         || cache.max_files != max_files
@@ -99,7 +132,7 @@ fn cache_is_fresh(cache: &FileIndexCache, roots: &[PathBuf], max_files: usize) -
     {
         return false;
     }
-    for (dir, mtime) in &cache.dir_mtimes {
+    for DirMtime(dir, mtime) in &cache.dir_mtimes {
         if dir_mtime_nanos(dir) != Some(*mtime) {
             return false;
         }
@@ -170,9 +203,9 @@ pub fn index_files_cached(
     }
 
     let resolved = active_roots(roots);
-    let mut cache_roots: Vec<PathBuf> = Vec::with_capacity(resolved.len());
+    let mut cache_roots: Vec<StoredPath> = Vec::with_capacity(resolved.len());
     for root in &resolved {
-        cache_roots.push(root.to_path_buf());
+        cache_roots.push(StoredPath(root.to_path_buf()));
     }
 
     if let Some(cached) = read_index_cache(cache_path)
@@ -202,16 +235,16 @@ fn walk_files(
     active_roots: &[&Path],
     max_files: usize,
     record_dir_mtimes: bool,
-) -> (Vec<FileEntry>, DirMtimes) {
+) -> (Vec<FileEntry>, Vec<DirMtime>) {
     let home = dirs::home_dir();
     let mut results = Vec::new();
-    let mut dir_mtimes: DirMtimes = Vec::new();
+    let mut dir_mtimes = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
 
     if record_dir_mtimes {
         for root in active_roots {
             if let Some(mtime) = dir_mtime_nanos(root) {
-                dir_mtimes.push((root.to_path_buf(), mtime));
+                dir_mtimes.push(DirMtime(root.to_path_buf(), mtime));
             }
         }
     }
@@ -245,7 +278,7 @@ fn walk_files(
                     && record_dir_mtimes
                     && let Some(mtime) = dir_mtime_nanos(&path)
                 {
-                    dir_mtimes.push((path.clone(), mtime));
+                    dir_mtimes.push(DirMtime(path.clone(), mtime));
                 }
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if name.starts_with('.') {
@@ -463,6 +496,26 @@ mod tests {
         assert_eq!(mode, 0o600, "cache file must not be readable by others");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn names_that_are_not_utf8_are_cached_too() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let (base, root, cache_path) = cache_fixture("latin1");
+        let roots = [root.clone()];
+        let odd_dir = root.join(OsStr::from_bytes(b"\xe9t\xe9"));
+        fs::create_dir(&odd_dir).expect("create dir");
+        fs::write(odd_dir.join(OsStr::from_bytes(b"caf\xe9.txt")), "x").expect("write file");
+
+        let walked = index_files_cached(&cache_path, &roots, 100);
+        let cached = read_index_cache(&cache_path);
+        let _ = fs::remove_dir_all(&base);
+
+        assert_eq!(walked.len(), 4);
+        assert_eq!(cached.expect("cache is written").entries, walked);
     }
 
     #[test]

@@ -1,6 +1,8 @@
 use crate::config::data_dir;
 use crate::{now_unix_secs, write_file_atomic};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 #[cfg(target_os = "linux")]
@@ -8,6 +10,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "windows"))]
 use std::process::{Command, Stdio};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 #[cfg(target_os = "linux")]
 use std::time::Duration;
@@ -17,6 +21,7 @@ pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_IMAGE_DIM: u32 = 8192;
 pub const MAX_IMAGE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_PREVIEW_CHARS: usize = 120;
+const IMAGES_DIR: &str = "clipboard";
 #[cfg(target_os = "linux")]
 const MAX_TYPE_LIST_BYTES: usize = 64 * 1024;
 #[cfg(target_os = "linux")]
@@ -45,6 +50,8 @@ pub struct ClipboardItem {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClipboardHistory {
     pub items: Vec<ClipboardItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_id: Option<String>,
 }
 
 /// Outcome of polling the OS clipboard off the UI thread.
@@ -52,8 +59,9 @@ pub struct ClipboardHistory {
 pub enum PolledClipboard {
     Unchanged,
     Text(String),
-    ImageDuplicate(String),
-    ImageNew(ClipboardItem),
+    Image(ClipboardItem),
+    /// Wayland clipboards can only be read with `wl-paste`, which is not installed.
+    MissingProgram,
 }
 
 pub fn clipboard_history_path() -> PathBuf {
@@ -61,7 +69,7 @@ pub fn clipboard_history_path() -> PathBuf {
 }
 
 pub fn clipboard_images_dir() -> PathBuf {
-    data_dir().join("clipboard")
+    data_dir().join(IMAGES_DIR)
 }
 
 pub fn text_id(text: &str) -> String {
@@ -159,17 +167,9 @@ impl ClipboardHistory {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        let Ok(raw) = fs::read_to_string(path) else {
-            return Self::default();
-        };
-        let mut history: Self = match serde_json::from_str(&raw) {
-            Ok(h) => h,
-            Err(_) => {
-                crate::backup_corrupt_file(path);
-                Self::default()
-            }
-        };
+        let mut history: Self = crate::load_json_or_default(path);
         history.normalize_order();
+        history.remove_orphan_images(path);
         history
     }
 
@@ -213,13 +213,11 @@ impl ClipboardHistory {
 
     /// Insert an already-prepared `ClipboardItem` (e.g. encoded on a background thread).
     pub fn push_prepared_item(&mut self, item: ClipboardItem, max_items: usize) -> bool {
-        if self.bump_existing(&item.id, item.created_at) {
-            delete_image_file(&item);
-            return true;
-        }
-        if self.items.iter().any(|existing| existing.id == item.id) {
-            delete_image_file(&item);
-            return false;
+        if let Some(existing) = self.items.iter_mut().find(|i| i.id == item.id) {
+            // The new file is the one known to exist, so the entry points to it from now on.
+            existing.content = item.content;
+            existing.image_path = item.image_path;
+            return self.bump_existing(&item.id, item.created_at);
         }
         let dest = self.pinned_count();
         self.items.insert(dest, item);
@@ -227,23 +225,13 @@ impl ClipboardHistory {
         true
     }
 
-    /// Move an existing item with `id` to the top of its pinned/unpinned section.
-    /// Returns `Some(true)` if moved, `Some(false)` if already at the top, `None` if missing.
-    pub fn bump_id(&mut self, id: &str) -> Option<bool> {
-        let now = now_unix_secs();
-        let pos = self.items.iter().position(|item| item.id == id)?;
-        let dest = if self.items[pos].pinned {
-            0
-        } else {
-            self.pinned_count()
-        };
-        if pos == dest {
-            return Some(false);
-        }
-        let mut existing = self.items.remove(pos);
-        existing.created_at = now;
-        self.items.insert(dest, existing);
-        Some(true)
+    /// Whether the entry with `id` is an image whose PNG file is gone.
+    pub fn image_file_is_missing(&self, id: &str) -> bool {
+        self.items
+            .iter()
+            .find(|item| item.id == id)
+            .and_then(|item| item.image_path.as_ref())
+            .is_some_and(|path| !path.is_file())
     }
 
     fn bump_existing(&mut self, id: &str, now: u64) -> bool {
@@ -370,6 +358,42 @@ impl ClipboardHistory {
         self.items = keep;
     }
 
+    /// Delete PNG files next to `history_path` that no entry refers to. They are
+    /// kept while a `.corrupt` backup, which may refer to them, is there.
+    pub fn remove_orphan_images(&self, history_path: &Path) {
+        let (Some(dir), Some(name)) = (history_path.parent(), history_path.file_name()) else {
+            return;
+        };
+        let backup_prefix = format!("{}.corrupt.", name.to_string_lossy());
+        let Ok(mut siblings) = fs::read_dir(dir) else {
+            return;
+        };
+        let may_be_needed = siblings.any(|entry| {
+            entry.map_or(true, |e| {
+                e.file_name().to_string_lossy().starts_with(&backup_prefix)
+            })
+        });
+        if may_be_needed {
+            return;
+        }
+        let Ok(images) = fs::read_dir(dir.join(IMAGES_DIR)) else {
+            return;
+        };
+        let used_names: HashSet<&OsStr> = self
+            .items
+            .iter()
+            .filter_map(|item| item.image_path.as_deref().and_then(Path::file_name))
+            .collect();
+        for path in images.filter_map(Result::ok).map(|e| e.path()) {
+            let is_used = path
+                .file_name()
+                .is_some_and(|file_name| used_names.contains(file_name));
+            if !is_used && path.extension().is_some_and(|ext| ext == "png") {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+
     pub fn clear_all(&mut self) {
         for item in self.items.drain(..) {
             delete_image_file(&item);
@@ -424,20 +448,46 @@ fn store_png_item(
     fs::create_dir_all(images_dir)?;
     let image_path = images_dir.join(format!("{hash_val:016x}.png"));
     write_file_atomic(&image_path, png_bytes)?;
-    Ok(ClipboardItem {
+    Ok(image_item(
+        image_path,
+        png_bytes.len() as u64,
+        width,
+        height,
+        id,
+    ))
+}
+
+/// The entry for an image whose PNG is already in `images_dir`.
+fn stored_image_item(
+    width: u32,
+    height: u32,
+    hash_val: u64,
+    id: &str,
+    images_dir: &Path,
+) -> Option<ClipboardItem> {
+    let path = images_dir.join(format!("{hash_val:016x}.png"));
+    let meta = fs::metadata(&path).ok().filter(fs::Metadata::is_file)?;
+    Some(image_item(path, meta.len(), width, height, id.to_string()))
+}
+
+fn image_item(
+    image_path: PathBuf,
+    png_len: u64,
+    width: u32,
+    height: u32,
+    id: String,
+) -> ClipboardItem {
+    ClipboardItem {
         id,
         kind: ClipboardKind::Image,
         content: image_path.to_string_lossy().into_owned(),
-        preview: format!(
-            "Image {width}×{height} ({} KB)",
-            png_bytes.len().div_ceil(1024)
-        ),
+        preview: format!("Image {width}×{height} ({} KB)", png_len.div_ceil(1024)),
         image_path: Some(image_path),
         width,
         height,
         pinned: false,
         created_at: now_unix_secs(),
-    })
+    }
 }
 
 fn delete_image_file(item: &ClipboardItem) {
@@ -453,11 +503,48 @@ fn is_wayland() -> bool {
 }
 
 #[cfg(target_os = "linux")]
+fn wl_paste_is_missing() -> bool {
+    let mut cmd = Command::new("wl-paste");
+    crate::sanitize_child_env(&mut cmd);
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+}
+
+/// Offer `bytes` as `mime` through `wl-copy`. Without an explicit type, `wl-copy`
+/// guesses one and offers e.g. a PEM key as something no text field accepts.
+#[cfg(target_os = "linux")]
+fn wl_copy(mime: &str, bytes: &[u8]) -> bool {
+    use io::Write;
+    let mut cmd = Command::new("wl-copy");
+    crate::sanitize_child_env(&mut cmd);
+    let Ok(mut child) = cmd
+        .args(["--type", mime])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let wrote = child
+        .stdin
+        .take()
+        .is_some_and(|mut stdin| stdin.write_all(bytes).is_ok());
+    let status = child.wait();
+    wrote && status.is_ok_and(|s| s.success())
+}
+
+#[cfg(target_os = "linux")]
 pub fn spawn_wayland_watcher() -> Option<tokio::process::Child> {
     if !is_wayland() {
         return None;
     }
     let mut cmd = tokio::process::Command::new("wl-paste");
+    crate::sanitize_tokio_child_env(&mut cmd);
     cmd.args(["--watch", "printf", "1\n"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -602,6 +689,7 @@ pub fn spawn_windows_clipboard_watcher() -> Option<tokio::sync::mpsc::UnboundedR
 #[cfg(target_os = "linux")]
 fn run_wl_paste_capped(args: &[&str], limit: usize) -> Option<Vec<u8>> {
     let mut cmd = Command::new("wl-paste");
+    crate::sanitize_child_env(&mut cmd);
     cmd.args(args);
     run_capped(cmd, limit, WL_PASTE_TIMEOUT)
 }
@@ -744,15 +832,76 @@ fn is_clipboard_concealed() -> bool {
     }
 }
 
+static PERSISTENT_ARBOARD: OnceLock<Mutex<Option<arboard::Clipboard>>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+static X11_CLIPBOARD_WINDOW: AtomicU32 = AtomicU32::new(x11rb::NONE);
+
 fn with_persistent_arboard<R>(f: impl FnOnce(&mut arboard::Clipboard) -> Option<R>) -> Option<R> {
-    static CB: OnceLock<Mutex<Option<arboard::Clipboard>>> = OnceLock::new();
-    let mutex = CB.get_or_init(|| Mutex::new(None));
+    let mutex = PERSISTENT_ARBOARD.get_or_init(|| Mutex::new(None));
     let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {
         *guard = arboard::Clipboard::new().ok();
     }
     let cb = guard.as_mut()?;
     f(cb)
+}
+
+/// Remember the window that serves the text or image Fletch just copied.
+#[cfg(target_os = "linux")]
+fn record_x11_clipboard_window() {
+    if !is_wayland() {
+        let window = x11_selection_owner(b"CLIPBOARD").unwrap_or(x11rb::NONE);
+        X11_CLIPBOARD_WINDOW.store(window, Ordering::Release);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn x11_selection_owner(selection: &[u8]) -> Option<u32> {
+    use x11rb::protocol::xproto::ConnectionExt;
+
+    let (conn, _) = x11rb::connect(None).ok()?;
+    let atom = conn.intern_atom(false, selection).ok()?.reply().ok()?.atom;
+    Some(conn.get_selection_owner(atom).ok()?.reply().ok()?.owner)
+}
+
+#[cfg(target_os = "linux")]
+fn restart_would_empty_clipboard(
+    our_window: u32,
+    selection_owner: impl Fn(&[u8]) -> Option<u32>,
+) -> bool {
+    our_window != x11rb::NONE
+        && selection_owner(b"CLIPBOARD") == Some(our_window)
+        && selection_owner(b"CLIPBOARD_MANAGER").is_none_or(|owner| owner == x11rb::NONE)
+}
+
+/// Drop the persistent clipboard handle so X11 can hand ownership over to a
+/// clipboard manager before the process exits or re-execs.
+pub fn release_os_clipboard() {
+    #[cfg(target_os = "linux")]
+    X11_CLIPBOARD_WINDOW.store(x11rb::NONE, Ordering::Release);
+    if let Some(mutex) = PERSISTENT_ARBOARD.get() {
+        let taken = mutex.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(taken);
+    }
+}
+
+/// Whether an automatic restart would drop clipboard content currently owned by
+/// this process on X11 because no clipboard manager is running to take it over.
+pub fn should_delay_restart_for_clipboard() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        !is_wayland()
+            && std::env::var_os("DISPLAY").is_some()
+            && restart_would_empty_clipboard(
+                X11_CLIPBOARD_WINDOW.load(Ordering::Acquire),
+                x11_selection_owner,
+            )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
 }
 
 /// Poll the OS clipboard completely off the UI thread.
@@ -765,7 +914,11 @@ pub fn poll_os_clipboard(
     #[cfg(target_os = "linux")]
     let skip_text = if is_wayland() {
         let Some(types) = run_wl_paste_capped(&["--list-types"], MAX_TYPE_LIST_BYTES) else {
-            return PolledClipboard::Unchanged;
+            return if wl_paste_is_missing() {
+                PolledClipboard::MissingProgram
+            } else {
+                PolledClipboard::Unchanged
+            };
         };
         let types = String::from_utf8_lossy(&types);
         if has_concealed_type(&types) {
@@ -819,11 +972,11 @@ pub fn poll_os_clipboard(
         if last_id == Some(id.as_str()) {
             return PolledClipboard::Unchanged;
         }
-        if images_dir.join(format!("{hash:016x}.png")).is_file() {
-            return PolledClipboard::ImageDuplicate(id);
+        if let Some(item) = stored_image_item(w, h, hash, &id, images_dir) {
+            return PolledClipboard::Image(item);
         }
         return match store_png_item(&png_bytes, w, h, hash, id, images_dir) {
-            Ok(item) => PolledClipboard::ImageNew(item),
+            Ok(item) => PolledClipboard::Image(item),
             Err(_) => PolledClipboard::Unchanged,
         };
     }
@@ -846,25 +999,26 @@ pub fn poll_os_clipboard(
     if last_id == Some(id.as_str()) {
         return PolledClipboard::Unchanged;
     }
-    if images_dir.join(format!("{hash:016x}.png")).is_file() {
-        return PolledClipboard::ImageDuplicate(id);
+    if let Some(item) = stored_image_item(w, h, hash, &id, images_dir) {
+        return PolledClipboard::Image(item);
     }
     match encode_rgba_item(&rgba[..expected], w, h, hash, id, images_dir) {
-        Ok(Some(item)) => PolledClipboard::ImageNew(item),
+        Ok(Some(item)) => PolledClipboard::Image(item),
         _ => PolledClipboard::Unchanged,
     }
 }
 
-/// Read plain text from the OS clipboard (prefers `wl-paste` on Wayland, falls back to `arboard`).
+/// Read plain text from the OS clipboard (`wl-paste` on Wayland, `arboard` elsewhere or when `wl-paste` is not installed).
 pub fn read_os_text() -> Option<String> {
     #[cfg(target_os = "linux")]
     if is_wayland() {
         let out = run_wl_paste_capped(
             &["--no-newline", "--type", "text"],
             MAX_CLIPBOARD_TEXT_BYTES,
-        )?;
-        let text = String::from_utf8(out).ok()?;
-        return (!text.is_empty()).then_some(text);
+        );
+        if out.is_some() || !wl_paste_is_missing() {
+            return String::from_utf8(out?).ok().filter(|t| !t.is_empty());
+        }
     }
 
     with_persistent_arboard(|cb| {
@@ -898,27 +1052,16 @@ pub fn read_os_image() -> Option<(Vec<u8>, u32, u32)> {
 /// Write plain text to the OS clipboard (prefers `wl-copy` on Wayland, falls back to persistent `arboard`).
 pub fn write_os_text(text: &str) -> io::Result<()> {
     #[cfg(target_os = "linux")]
-    if is_wayland()
-        && let Ok(mut child) = Command::new("wl-copy")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-    {
-        use io::Write;
-        let wrote = child
-            .stdin
-            .take()
-            .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
-        let status = child.wait();
-        if wrote && status.is_ok_and(|s| s.success()) {
-            return Ok(());
-        }
+    if is_wayland() && wl_copy("text/plain", text.as_bytes()) {
+        return Ok(());
     }
 
     let text_owned = text.to_string();
     with_persistent_arboard(|cb| cb.set_text(text_owned).ok())
-        .ok_or_else(|| io::Error::other("failed to write text to clipboard"))
+        .ok_or_else(|| io::Error::other("failed to write text to clipboard"))?;
+    #[cfg(target_os = "linux")]
+    record_x11_clipboard_window();
+    Ok(())
 }
 
 /// Write a PNG image file to the OS clipboard.
@@ -932,23 +1075,8 @@ pub fn write_os_image_path(path: &Path) -> io::Result<()> {
     }
 
     #[cfg(target_os = "linux")]
-    if is_wayland()
-        && let Ok(mut child) = Command::new("wl-copy")
-            .args(["--type", "image/png"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-    {
-        use io::Write;
-        let wrote = child
-            .stdin
-            .take()
-            .is_some_and(|mut stdin| stdin.write_all(&bytes).is_ok());
-        let status = child.wait();
-        if wrote && status.is_ok_and(|s| s.success()) {
-            return Ok(());
-        }
+    if is_wayland() && wl_copy("image/png", &bytes) {
+        return Ok(());
     }
 
     let img = decode_png_limited(&bytes)
@@ -963,7 +1091,10 @@ pub fn write_os_image_path(path: &Path) -> io::Result<()> {
         })
         .ok()
     })
-    .ok_or_else(|| io::Error::other("failed to write image to clipboard"))
+    .ok_or_else(|| io::Error::other("failed to write image to clipboard"))?;
+    #[cfg(target_os = "linux")]
+    record_x11_clipboard_window();
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1067,6 +1198,131 @@ mod tests {
     }
 
     #[test]
+    fn clearing_removes_orphan_images_unless_a_backup_may_need_them() {
+        let dir = temp_dir("orphans");
+        let history_path = dir.join("clipboard.json");
+        let images = dir.join(IMAGES_DIR);
+        let mut hist = ClipboardHistory::default();
+        hist.push_image_rgba(&[1, 2, 3, 255], 1, 1, &images, 10)
+            .expect("push image");
+        let kept = hist.items[0].image_path.clone().expect("image path");
+        let orphan = images.join("0123456789abcdef.png");
+        fs::write(&orphan, "x").expect("write orphan");
+
+        let backup = dir.join("clipboard.json.corrupt.1.0");
+        fs::write(&backup, "x").expect("write backup");
+        hist.remove_orphan_images(&history_path);
+        assert!(orphan.is_file());
+
+        fs::remove_file(&backup).expect("remove backup");
+        hist.remove_orphan_images(&history_path);
+        assert!(!orphan.exists() && kept.is_file());
+
+        // Loading history also cleans up orphan PNGs and keeps last_seen_id.
+        let orphan_on_load = images.join("fedcba9876543210.png");
+        fs::write(&orphan_on_load, "x").expect("write orphan 2");
+        hist.last_seen_id = Some("txt:deadbeef".to_string());
+        hist.save_to(&history_path).expect("save");
+        let loaded = ClipboardHistory::load_from(&history_path);
+        assert!(!orphan_on_load.exists() && kept.is_file());
+        assert_eq!(loaded.last_seen_id.as_deref(), Some("txt:deadbeef"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Re-run `test` in a child process that sees a Wayland session and only the
+    /// programs in `path`. Returns `true` inside that child.
+    #[cfg(target_os = "linux")]
+    fn in_fake_wayland(test: &str, path: impl AsRef<std::ffi::OsStr>) -> bool {
+        if std::env::var_os("FLETCH_FAKE_WAYLAND").is_some() {
+            return true;
+        }
+        let out = Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", &format!("clipboard::tests::{test}")])
+            .env("FLETCH_FAKE_WAYLAND", "1")
+            .env("WAYLAND_DISPLAY", "fletch-test")
+            .env_remove("DISPLAY")
+            .env("PATH", path)
+            .output()
+            .expect("run child test");
+        let log = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && log.contains("1 passed"), "{log}");
+        false
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_missing_wl_paste_is_reported() {
+        if !in_fake_wayland("a_missing_wl_paste_is_reported", "/nonexistent") {
+            return;
+        }
+        assert_eq!(
+            poll_os_clipboard(None, true, Path::new("/nonexistent")),
+            PolledClipboard::MissingProgram
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_text_has_a_text_type_and_lost_images_come_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("wayland");
+        let mut path = dir.clone().into_os_string();
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        if std::env::var_os("FLETCH_FAKE_WAYLAND").is_none() {
+            fs::create_dir_all(&dir).expect("create dir");
+            let png = encode_rgba_item(&[1, 2, 3, 255], 1, 1, 1, String::new(), &dir)
+                .expect("encode")
+                .and_then(|item| item.image_path)
+                .expect("png");
+            fs::rename(png, dir.join("clip")).expect("rename png");
+            for (name, body) in [
+                ("wl-copy", "echo \"$@\" > \"${0%/*}/args\"; cat > /dev/null"),
+                (
+                    "wl-paste",
+                    "[ \"$1\" = --list-types ] && echo image/png || cat \"${0%/*}/clip\"",
+                ),
+            ] {
+                let file = dir.join(name);
+                fs::write(&file, format!("#!/bin/sh\n{body}\n")).expect("write stub");
+                fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).expect("chmod");
+            }
+        }
+        if !in_fake_wayland(
+            "wayland_text_has_a_text_type_and_lost_images_come_back",
+            path,
+        ) {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let bin = std::env::var_os("PATH")
+            .and_then(|p| std::env::split_paths(&p).next())
+            .expect("stub folder");
+        write_os_text("-----BEGIN PGP MESSAGE-----").expect("copy");
+        let args = fs::read_to_string(bin.join("args")).expect("read args");
+        assert_eq!(args.trim(), "--type text/plain");
+
+        let images = bin.join("images");
+        let poll = || match poll_os_clipboard(None, true, &images) {
+            PolledClipboard::Image(item) => item,
+            other => panic!("expected an image, got {other:?}"),
+        };
+        let first = poll();
+        let file = first.image_path.clone().expect("image path");
+
+        let mut lost_entry = ClipboardHistory::default();
+        assert!(lost_entry.push_prepared_item(poll(), 10));
+        assert_eq!(lost_entry.items[0].preview, first.preview);
+
+        fs::remove_file(&file).expect("lose the png");
+        assert!(lost_entry.image_file_is_missing(&first.id));
+        assert!(!lost_entry.push_prepared_item(poll(), 10));
+        assert!(file.is_file());
+        assert_eq!(lost_entry.items.len(), 1);
+    }
+
+    #[test]
     fn rejects_oversized_text_and_streams_preview() {
         let mut hist = ClipboardHistory::default();
         let huge = "a".repeat(MAX_CLIPBOARD_TEXT_BYTES + 1);
@@ -1076,6 +1332,26 @@ mod tests {
         let preview = make_preview(&long_ws);
         assert!(preview.ends_with('…'));
         assert!(preview.chars().count() <= MAX_PREVIEW_CHARS);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_restart_waits_while_our_window_still_serves_the_clipboard() {
+        let would_empty = |ours, clipboard, manager| {
+            restart_would_empty_clipboard(ours, |selection| match selection {
+                b"CLIPBOARD" => clipboard,
+                _ => manager,
+            })
+        };
+        assert!(would_empty(7, Some(7), Some(x11rb::NONE)));
+        assert!(!would_empty(7, Some(7), Some(9)));
+        assert!(!would_empty(7, Some(8), Some(x11rb::NONE)));
+        assert!(!would_empty(7, None, None));
+        assert!(!would_empty(
+            x11rb::NONE,
+            Some(x11rb::NONE),
+            Some(x11rb::NONE)
+        ));
     }
 
     #[cfg(target_os = "linux")]
