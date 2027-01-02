@@ -221,7 +221,8 @@ impl App {
 
         match key {
             Key::Named(Named::Delete)
-                if self.mode == PaletteMode::Clipboard
+                if !repeat
+                    && self.mode == PaletteMode::Clipboard
                     && (self.query.is_empty() || modifiers.control()) =>
             {
                 if let Some(id) = self

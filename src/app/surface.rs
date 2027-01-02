@@ -102,7 +102,9 @@ impl App {
             }
         }
         self.opened_at = Some(Instant::now());
+        self.blur_hidden_at = None;
         self.pending_confirm = None;
+        self.recording_keybind = None;
         self.recompute_search();
         self.recompute_clipboard_filter();
 

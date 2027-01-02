@@ -37,6 +37,8 @@ pub struct ScriptDraft {
     pub title: String,
     pub description: String,
     pub command: String,
+    /// Original body loaded when opening Edit, used to detect external changes.
+    pub original_command: Option<String>,
     pub is_multiline: bool,
     pub mode: ScriptMode,
     pub timeout_secs: u64,
@@ -50,6 +52,7 @@ impl Default for ScriptDraft {
             title: String::new(),
             description: String::new(),
             command: String::new(),
+            original_command: None,
             is_multiline: false,
             mode: ScriptMode::Full,
             timeout_secs: 30,
@@ -625,6 +628,7 @@ mod tests {
             icon_path: None,
             keywords: Vec::new(),
             terminal: false,
+            working_dir: None,
             desktop_path: PathBuf::from(format!("/usr/share/applications/{id}")),
         }
     }

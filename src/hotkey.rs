@@ -11,7 +11,8 @@ mod win {
     use tokio::sync::mpsc::UnboundedSender;
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, RegisterHotKey, UnregisterHotKey, VK_SPACE,
+        MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey, UnregisterHotKey,
+        VK_SPACE,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetMessageW, MSG, PostThreadMessageW, WM_HOTKEY, WM_QUIT,
@@ -28,7 +29,7 @@ mod win {
     }
 
     fn mods_for(chord: KeyChord) -> u32 {
-        let mut mods = 0u32;
+        let mut mods = MOD_NOREPEAT;
         if chord.alt {
             mods |= MOD_ALT;
         }
@@ -64,13 +65,13 @@ mod win {
                     RegisterHotKey(
                         core::ptr::null_mut(),
                         HOTKEY_ID_TOGGLE,
-                        MOD_ALT,
+                        MOD_ALT | MOD_NOREPEAT,
                         VK_SPACE as u32,
                     ) != 0
                         || RegisterHotKey(
                             core::ptr::null_mut(),
                             HOTKEY_ID_TOGGLE,
-                            MOD_CONTROL | MOD_ALT,
+                            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
                             VK_SPACE as u32,
                         ) != 0
                 };

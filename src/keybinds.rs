@@ -94,6 +94,7 @@ impl BindKey {
             "pageup" | "pgup" => Some(Self::PageUp),
             "pagedown" | "pgdn" => Some(Self::PageDown),
             "insert" | "ins" => Some(Self::Insert),
+            "plus" => Some(Self::Char('+')),
             s if s.starts_with('f') && (2..=3).contains(&s.len()) => {
                 let n = s[1..].parse::<u8>().ok()?;
                 (1..=12).contains(&n).then_some(Self::Function(n))
@@ -149,6 +150,7 @@ impl BindKey {
 
     fn format_long(self) -> String {
         match self {
+            Self::Char('+') => "Plus".to_string(),
             Self::Char(c) => c.to_ascii_uppercase().to_string(),
             Self::Space => "Space".to_string(),
             Self::Enter => "Enter".to_string(),
@@ -236,7 +238,13 @@ impl KeyChord {
         let mut super_key = false;
         let mut key: Option<BindKey> = None;
 
-        for raw in spec.split('+').map(str::trim).filter(|s| !s.is_empty()) {
+        let trimmed = spec.trim();
+        let (mod_part, trailing_plus) = match trimmed.strip_suffix("++") {
+            Some(prefix) if !prefix.ends_with('+') => (prefix, true),
+            _ => (trimmed, false),
+        };
+
+        for raw in mod_part.split('+').map(str::trim).filter(|s| !s.is_empty()) {
             match raw.to_ascii_lowercase().as_str() {
                 "ctrl" | "control" => ctrl = true,
                 "alt" => alt = true,
@@ -249,6 +257,12 @@ impl KeyChord {
                     key = Some(BindKey::from_name(raw)?);
                 }
             }
+        }
+        if trailing_plus {
+            if key.is_some() {
+                return None;
+            }
+            key = Some(BindKey::Char('+'));
         }
 
         let key = key?;
@@ -479,6 +493,17 @@ mod tests {
         let ctrl_comma = KeyChord::parse("Ctrl+,").expect("parse Ctrl+,");
         assert_eq!(ctrl_comma.format(), "Ctrl+,");
         assert_eq!(ctrl_comma.to_win_vk(), Some(0xBC));
+
+        let ctrl_plus = KeyChord::parse("Ctrl+Plus").expect("parse Ctrl+Plus");
+        assert_eq!(ctrl_plus.format(), "Ctrl+Plus");
+        assert_eq!(ctrl_plus.short_label(), "Ctrl+Plus");
+        assert!(ctrl_plus.matches(&Key::Character("+".into()), Modifiers::CTRL));
+        assert_eq!(KeyChord::parse("Ctrl++"), Some(ctrl_plus));
+        assert_eq!(KeyChord::parse("Ctrl+"), None);
+        assert_eq!(
+            record_from_event(&Key::Character("+".into()), Modifiers::CTRL, false),
+            RecordOutcome::Recorded(ctrl_plus)
+        );
 
         // Bare typing keys and Shift-only chars are rejected for in-app binds.
         assert_eq!(KeyChord::parse("v"), None);

@@ -80,6 +80,9 @@ pub fn exec_if_pending() {
     let Some(stamp) = STAMP.get() else {
         return;
     };
+    // Drop any persistent X11 clipboard handle so it can hand over ownership
+    // to a clipboard manager before exec replaces this process image.
+    fletch_core::clipboard::release_os_clipboard();
     // The old process owned the IPC socket; the new one re-binds it.
     #[cfg(target_os = "linux")]
     let _ = std::fs::remove_file(fletch_core::ipc::socket_path());

@@ -65,22 +65,34 @@ pub(super) fn view_clipboard_body(app: &App, palette: Palette) -> Element<'_, Me
                 .on_press(Message::ClipboardFilterChanged(filter)),
         );
     }
-    let toolbar = container(
-        row![
-            filter_row,
-            space::horizontal().width(Fill),
-            text(format!("{} items saved", app.clipboard.items.len()))
-                .size(11)
-                .color(palette.muted),
-            button(text("Clear Unpinned").size(11))
-                .padding([4, 10])
-                .style(theme::subtle_button(palette))
-                .on_press(Message::ClipboardClearUnpinned),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
-    )
-    .padding(Padding::from([8, 16]));
+    let mut toolbar = column![
+        container(
+            row![
+                filter_row,
+                space::horizontal().width(Fill),
+                text(format!("{} items saved", app.clipboard.items.len()))
+                    .size(11)
+                    .color(palette.muted),
+                button(text("Clear Unpinned").size(11))
+                    .padding([4, 10])
+                    .style(theme::subtle_button(palette))
+                    .on_press(Message::ClipboardClearUnpinned),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding(Padding::from([8, 16]))
+    ];
+    if app.clipboard_program_missing {
+        toolbar = toolbar.push(
+            container(
+                text("New copies are not recorded: install wl-clipboard, which Fletch needs on Wayland.")
+                    .size(12)
+                    .color(palette.text),
+            )
+            .padding(Padding::from([0, 16]).bottom(8)),
+        );
+    }
 
     if indices.is_empty() {
         let (title, hint) = if app.clipboard.items.is_empty() {

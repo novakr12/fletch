@@ -30,6 +30,77 @@ enum CliAction {
     Version,
 }
 
+impl CliAction {
+    /// Short-lived CLI commands that write to stdout or stderr.
+    #[cfg(any(target_os = "windows", test))]
+    fn needs_console(&self) -> bool {
+        matches!(self, Self::Help | Self::Version | Self::AddScript { .. })
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn attach_parent_console() {
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+    // Keeps redirected stdout/stderr handles intact while restoring terminal output.
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win_instance {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::{
+        CreateMutexW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE,
+    };
+
+    const MUTEX_NAME: &str = "Local\\io.github.novakr12.Fletch";
+
+    fn wide_mutex_name() -> Vec<u16> {
+        OsStr::new(MUTEX_NAME)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    /// Holds the named instance mutex while the daemon runs so Inno Setup and
+    /// `--quit` can detect when Fletch has finished exiting.
+    pub struct InstanceGuard(HANDLE);
+
+    impl InstanceGuard {
+        pub fn acquire() -> Self {
+            let wide = wide_mutex_name();
+            let handle = unsafe { CreateMutexW(core::ptr::null(), 0, wide.as_ptr()) };
+            Self(handle)
+        }
+    }
+
+    impl Drop for InstanceGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    pub fn is_running() -> bool {
+        let wide = wide_mutex_name();
+        let handle = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, wide.as_ptr()) };
+        if handle.is_null() {
+            false
+        } else {
+            unsafe {
+                CloseHandle(handle);
+            }
+            true
+        }
+    }
+}
+
 fn parse_cli_args(args: &[String]) -> CliAction {
     match args.first().map(String::as_str) {
         Some("--toggle" | "-t") => CliAction::Send(IpcCommand::Toggle),
@@ -84,9 +155,38 @@ fn send_ipc(cmd: IpcCommand) -> bool {
     rt.block_on(ipc::send_command(cmd)).is_ok()
 }
 
+fn wait_for_daemon_exit() {
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return;
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        let ipc_alive = rt.block_on(ipc::send_command(IpcCommand::Ping)).is_ok();
+        #[cfg(target_os = "windows")]
+        let mutex_alive = win_instance::is_running();
+        #[cfg(not(target_os = "windows"))]
+        let mutex_alive = false;
+        if !ipc_alive && !mutex_alive {
+            #[cfg(target_os = "windows")]
+            // Give Windows a brief moment to release the exiting image handle.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 fn main() -> iced::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (start_hidden, initial_mode) = match parse_cli_args(&args) {
+    let action = parse_cli_args(&args);
+    #[cfg(target_os = "windows")]
+    if action.needs_console() {
+        attach_parent_console();
+    }
+    let (start_hidden, initial_mode) = match action {
         CliAction::Help => {
             print_help();
             return Ok(());
@@ -128,6 +228,9 @@ fn main() -> iced::Result {
         }
         CliAction::Send(cmd) => {
             if send_ipc(cmd) {
+                if cmd == IpcCommand::Quit {
+                    wait_for_daemon_exit();
+                }
                 return Ok(());
             }
             match cmd {
@@ -153,6 +256,8 @@ fn main() -> iced::Result {
         }
     };
 
+    #[cfg(target_os = "windows")]
+    let _instance_guard = win_instance::InstanceGuard::acquire();
     reexec::record_current_binary();
     let result = iced::daemon(
         move || App::boot(start_hidden, initial_mode.clone()),
@@ -164,8 +269,10 @@ fn main() -> iced::Result {
     .subscription(App::subscription)
     .antialiasing(true)
     .run();
+    ipc::cleanup_server();
     #[cfg(unix)]
     scripts::stop_running_scripts();
+    fletch_core::clipboard::release_os_clipboard();
     reexec::exec_if_pending();
     result
 }
@@ -227,5 +334,23 @@ mod tests {
         );
         assert_eq!(parse_cli_args(&["--help".into()]), CliAction::Help);
         assert_eq!(parse_cli_args(&["--version".into()]), CliAction::Version);
+        assert!(CliAction::Help.needs_console());
+        assert!(CliAction::Version.needs_console());
+        assert!(
+            CliAction::AddScript {
+                command_or_path: "echo hi".into(),
+                title: None,
+            }
+            .needs_console()
+        );
+        assert!(
+            !CliAction::Run {
+                start_hidden: false
+            }
+            .needs_console()
+        );
+        assert!(!CliAction::Run { start_hidden: true }.needs_console());
+        assert!(!CliAction::Send(IpcCommand::Toggle).needs_console());
+        assert!(!CliAction::Send(IpcCommand::Quit).needs_console());
     }
 }

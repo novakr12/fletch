@@ -58,7 +58,7 @@ fn app_in(dir: &std::path::Path) -> App {
         ClipboardHistory::load_from(&clipboard_path),
         clipboard_path,
         mpsc::unbounded_channel().0,
-        mpsc::unbounded_channel().0,
+        mpsc::channel(SCRIPT_EVENT_CHANNEL_CAPACITY).0,
     )
 }
 
@@ -550,6 +550,33 @@ fn output_of_an_earlier_script_stays_out_of_the_new_log() {
     assert_eq!(run.format_full_output().trim(), "new line");
 }
 
+#[test]
+fn json_results_longer_than_the_log_limits_still_become_rows() {
+    let sub = "é".repeat(60);
+    let items: Vec<String> = (0..40)
+        .map(|i| format!(r#"{{"title":"Item {i}","subtitle":"{sub}"}}"#))
+        .collect();
+    let one_line = format!("[{}]", items.join(","));
+    let many_lines = one_line.replace(',', ",\n\n\n\n\n\n\n");
+    let redrawn = "Loading\r[{\"title\":\"Item 0\"}]".to_string();
+    for (output, rows) in [(one_line, 40), (many_lines, 40), (redrawn, 1)] {
+        let mut app = test_app();
+        let _cancelled = start_running(&mut app, "List", false);
+        let id = app.script_run_seq;
+        for ev in [
+            ScriptEvent::Output(output),
+            ScriptEvent::Finished {
+                success: true,
+                error: None,
+            },
+        ] {
+            let _ = app.update(Message::External(ExternalEvent::Script(id, ev)));
+        }
+        let run = app.script_run.as_ref().expect("finished run");
+        assert_eq!(run.structured_results.len(), rows);
+    }
+}
+
 #[tokio::test]
 async fn enter_opens_the_highlighted_row_below_an_instant_result() {
     let mut app = test_app();
@@ -767,4 +794,316 @@ fn a_failed_dropline_send_is_reported() {
         run("exit 1"),
         Err("Dropline failed: it stopped early".to_owned())
     );
+}
+
+#[tokio::test]
+async fn fast_script_output_is_backpressured_by_bounded_channel() {
+    let (src_tx, src_rx) = mpsc::channel(4);
+    let (dst_tx, mut dst_rx) = mpsc::channel(2);
+    let forwarder = tokio::spawn(actions::forward_script_events(7, src_rx, dst_tx));
+
+    let chunk = "x".repeat(32 * 1024);
+    let producer = tokio::spawn(async move {
+        for _ in 0..32 {
+            if src_tx
+                .send(ScriptEvent::Output(chunk.clone()))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+        let _ = src_tx
+            .send(ScriptEvent::Finished {
+                success: true,
+                error: None,
+            })
+            .await;
+    });
+
+    // Without draining dst_rx, the producer must pause rather than finishing everything.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(!producer.is_finished());
+
+    let mut saw_finished = false;
+    while let Some((run_id, ev)) = dst_rx.recv().await {
+        assert_eq!(run_id, 7);
+        if matches!(ev, ScriptEvent::Finished { success: true, .. }) {
+            saw_finished = true;
+        }
+    }
+    producer.await.expect("producer");
+    forwarder.await.expect("forwarder");
+    assert!(saw_finished);
+}
+
+#[test]
+fn restart_waits_for_silent_scripts_unseen_output_and_waiting_toasts() {
+    let mut app = test_app();
+    app.window_id = None;
+    assert!(app.is_idle_for_restart());
+
+    app.running_silent_scripts = 1;
+    assert!(!app.is_idle_for_restart());
+    let _ = app.update(Message::SilentScriptFinished {
+        title: "Backup".to_string(),
+        result: Ok(fletch_core::scripts::ScriptOutput {
+            success: true,
+            stdout: String::new(),
+            stderr: String::new(),
+        }),
+    });
+    assert_eq!(app.running_silent_scripts, 0);
+    // Toast is still waiting for the user to open the window.
+    assert!(!app.is_idle_for_restart());
+    if let Some(toast) = app.toast.as_mut() {
+        toast.start_timer();
+    }
+    assert!(app.is_idle_for_restart());
+
+    // A finished script run whose output has not been seen yet also blocks restart.
+    let _cancelled = start_running(&mut app, "Upgrade", false);
+    let id = app.script_run_seq;
+    let _ = app.update(Message::External(ExternalEvent::Script(
+        id,
+        ScriptEvent::Finished {
+            success: true,
+            error: None,
+        },
+    )));
+    assert!(app.script_run.is_some());
+    assert!(!app.is_idle_for_restart());
+
+    // An in-flight clipboard write also delays restart until completion.
+    app.script_run = None;
+    app.clipboard_writes_in_flight = 1;
+    assert!(!app.is_idle_for_restart());
+    let _ = app.update(Message::ClipboardWriteCompleted(Ok(None)));
+    assert!(app.is_idle_for_restart());
+}
+
+#[tokio::test]
+async fn interactive_script_finish_refocuses_search_input() {
+    let mut app = test_app();
+    let _cancelled = start_running(&mut app, "Prompt", true);
+    let id = app.script_run_seq;
+    let task = app.update(Message::External(ExternalEvent::Script(
+        id,
+        ScriptEvent::Finished {
+            success: true,
+            error: None,
+        },
+    )));
+    let actions: Vec<_> = runtime::task::into_stream(task)
+        .expect("focus task")
+        .collect()
+        .await;
+    assert!(
+        actions.iter().any(|a| matches!(a, Action::Widget(_))),
+        "expected focus widget operation on interactive finish"
+    );
+}
+
+#[tokio::test]
+async fn holding_delete_repeat_does_not_delete_clipboard_entries() {
+    let mut app = test_app();
+    let _ = app.update(Message::ClipboardPolled(PolledClipboard::Text(
+        "first".to_string(),
+    )));
+    let _ = app.update(Message::ClipboardPolled(PolledClipboard::Text(
+        "second".to_string(),
+    )));
+    let _ = app.switch_mode(PaletteMode::Clipboard);
+    assert_eq!(app.clipboard.items.len(), 2);
+
+    let mut repeated_del = key_event(Named::Delete);
+    if let keyboard::Event::KeyPressed { repeat, .. } = &mut repeated_del {
+        *repeat = true;
+    }
+    let _ = app.handle_key(repeated_del);
+    assert_eq!(app.clipboard.items.len(), 2);
+
+    let _ = app.handle_key(key_event(Named::Delete));
+    assert_eq!(app.clipboard.items.len(), 1);
+}
+
+#[tokio::test]
+async fn deleted_clipboard_entry_stays_deleted_after_restart() {
+    let mut app = test_app();
+    let _ = app.update(Message::ClipboardPolled(PolledClipboard::Text(
+        "secret".to_string(),
+    )));
+    let id = app.clipboard.items[0].id.clone();
+    let _ = app.update(Message::ClipboardDelete(id.clone()));
+    assert!(app.clipboard.items.is_empty());
+
+    // Persist synchronously so the simulated restart reads the latest file.
+    app.clipboard
+        .save_to(&app.clipboard_path)
+        .expect("save clipboard");
+
+    let mut restarted = app_in(&app.dir);
+    assert_eq!(restarted.last_polled_clip_id.as_deref(), Some(id.as_str()));
+    let _ = restarted.update(Message::ClipboardPolled(PolledClipboard::Text(
+        "secret".to_string(),
+    )));
+    assert!(restarted.clipboard.items.is_empty());
+}
+
+#[test]
+fn background_loads_do_not_snap_clipboard_scroll_back() {
+    let mut app = test_app();
+    for i in 0..40 {
+        app.clipboard.push_text(format!("entry {i}"), 100);
+    }
+    let _ = app.switch_mode(PaletteMode::Clipboard);
+    app.scroll_y = 420.0;
+    app.scroll_target_y = 420.0;
+
+    let _ = app.update(Message::WindowsLoaded(Vec::new()));
+    let _ = app.update(Message::MediaLoaded(None));
+    assert_eq!(app.scroll_y, 420.0);
+    assert_eq!(app.scroll_target_y, 420.0);
+}
+
+#[test]
+fn clipboard_filter_change_queues_thumbnails_for_older_images() {
+    let mut app = test_app();
+    let img_path = app.dir.join("old.png");
+    std::fs::write(&img_path, b"not-a-png").expect("write dummy");
+    app.clipboard
+        .items
+        .push(fletch_core::clipboard::ClipboardItem {
+            id: "img:old".to_string(),
+            kind: fletch_core::clipboard::ClipboardKind::Image,
+            content: img_path.to_string_lossy().into_owned(),
+            preview: "Image 1x1".to_string(),
+            image_path: Some(img_path.clone()),
+            width: 1,
+            height: 1,
+            pinned: true,
+            created_at: 1,
+        });
+    // Place 50 newer text entries ahead of the image.
+    for i in 0..50 {
+        app.clipboard.items.insert(
+            0,
+            fletch_core::clipboard::ClipboardItem {
+                id: format!("txt:{i}"),
+                kind: fletch_core::clipboard::ClipboardKind::Text,
+                content: format!("text {i}"),
+                preview: format!("text {i}"),
+                image_path: None,
+                width: 0,
+                height: 0,
+                pinned: false,
+                created_at: 2 + i as u64,
+            },
+        );
+    }
+    let _ = app.switch_mode(PaletteMode::Clipboard);
+    assert!(app.clip_thumbs.needs_load(&img_path));
+
+    let _ = app.update(Message::ClipboardFilterChanged(
+        model::ClipboardFilter::Images,
+    ));
+    assert!(!app.clip_thumbs.needs_load(&img_path));
+}
+
+#[test]
+fn opening_clipboard_while_recording_keybind_cancels_recording() {
+    let mut app = test_app();
+    app.mode = PaletteMode::Settings;
+    app.recording_keybind = Some(KeybindTarget::OpenSettings);
+
+    let _ = app.on_ipc(IpcCommand::Clipboard);
+    assert_eq!(app.mode, PaletteMode::Clipboard);
+    assert!(app.recording_keybind.is_none());
+
+    app.mode = PaletteMode::Settings;
+    app.recording_keybind = Some(KeybindTarget::ToggleClipboard);
+    let _ = app.on_tray(TrayEvent::OpenClipboard);
+    assert_eq!(app.mode, PaletteMode::Clipboard);
+    assert!(app.recording_keybind.is_none());
+}
+
+#[test]
+fn escape_leaves_add_script_form_on_first_press_when_field_is_focused() {
+    let mut app = test_app();
+    let _ = app.update(Message::OpenAddScript);
+    assert!(matches!(app.mode, PaletteMode::AddScript(_)));
+    let title_id = app.add_script_title_id.clone();
+
+    let _ = press(
+        &mut app,
+        Some(&title_id),
+        Key::Named(Named::Escape),
+        Modifiers::empty(),
+    );
+    assert_eq!(app.mode, PaletteMode::Search);
+}
+
+#[test]
+fn open_edit_script_remembers_original_command_for_conflict_detection() {
+    let mut app = test_app();
+    let path = scripts::create_script_in(
+        &app.dir,
+        "Original",
+        "",
+        "echo hi",
+        ScriptMode::Full,
+        false,
+        30,
+    )
+    .expect("create script");
+    let cmd = ScriptCommand {
+        id: "script:original".to_string(),
+        title: "Original".to_string(),
+        description: String::new(),
+        mode: ScriptMode::Full,
+        path,
+        needs_arg: false,
+        timeout_secs: 30,
+    };
+    let _ = app.update(Message::OpenEditScript(cmd));
+    match &app.mode {
+        PaletteMode::AddScript(draft) => {
+            assert_eq!(draft.command, "echo hi");
+            assert_eq!(draft.original_command.as_deref(), Some("echo hi"));
+        }
+        other => panic!("expected AddScript mode, got {other:?}"),
+    }
+}
+
+#[test]
+fn tray_toggle_immediately_after_blur_hide_does_not_reopen_palette() {
+    let mut app = test_app();
+    let id = window::Id::unique();
+    app.window_id = Some(id);
+    app.window_focused = true;
+    app.config.close_on_blur = true;
+    // Past BLUR_GRACE_MS so blur closes the palette.
+    app.opened_at = Some(Instant::now() - Duration::from_secs(1));
+
+    let _ = app.on_window_unfocused(id);
+    assert!(app.window_id.is_none());
+    assert!(app.blur_hidden_at.is_some());
+
+    // Mouse-up on the tray icon right after blur-hide must keep the palette closed.
+    let _ = app.on_tray(TrayEvent::Toggle);
+    assert!(app.window_id.is_none());
+    assert!(app.blur_hidden_at.is_none());
+
+    // A deliberate second click opens the palette normally.
+    let _ = app.on_tray(TrayEvent::Toggle);
+    assert!(app.window_id.is_some());
+
+    // Blur-hide followed by a click after the debounce window also opens the palette.
+    let id2 = app.window_id.expect("reopened window");
+    app.opened_at = Some(Instant::now() - Duration::from_secs(1));
+    let _ = app.on_window_unfocused(id2);
+    assert!(app.window_id.is_none());
+    app.blur_hidden_at = Some(Instant::now() - Duration::from_secs(1));
+    let _ = app.on_tray(TrayEvent::Toggle);
+    assert!(app.window_id.is_some());
 }

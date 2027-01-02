@@ -16,14 +16,17 @@ pub(super) fn view_add_script_body<'a>(
     palette: Palette,
     draft: &'a ScriptDraft,
 ) -> Element<'a, Message> {
+    let title_input = text_input("e.g. System Update", &draft.title)
+        .id(app.add_script_title_id.clone())
+        .on_input(|value| Message::DraftEdited(DraftEdit::Title(value)))
+        .size(13)
+        .padding([8, 10])
+        .style(theme::form_input(palette));
     let title_row = column![
         text("Title").size(12).color(palette.muted),
-        text_input("e.g. System Update", &draft.title)
-            .id(app.add_script_title_id.clone())
-            .on_input(|value| Message::DraftEdited(DraftEdit::Title(value)))
-            .size(13)
-            .padding([8, 10])
-            .style(theme::form_input(palette)),
+        shortcut_field(title_input, |key, modifiers| {
+            app.is_shortcut(key, modifiers)
+        }),
     ]
     .spacing(5);
 
@@ -41,26 +44,32 @@ pub(super) fn view_add_script_body<'a>(
         .style(theme::preview_panel(palette))
         .into()
     } else {
+        let cmd_input = text_input("/path/to/script.sh or topgrade", &draft.command)
+            .on_input(|value| Message::DraftEdited(DraftEdit::Command(value)))
+            .on_submit(Message::SaveNewScript)
+            .size(13)
+            .padding([8, 10])
+            .style(theme::form_input(palette));
         column![
             text("Command or Script Path").size(12).color(palette.muted),
-            text_input("/path/to/script.sh or topgrade", &draft.command)
-                .on_input(|value| Message::DraftEdited(DraftEdit::Command(value)))
-                .on_submit(Message::SaveNewScript)
-                .size(13)
-                .padding([8, 10])
-                .style(theme::form_input(palette)),
+            shortcut_field(cmd_input, |key, modifiers| {
+                app.is_shortcut(key, modifiers)
+            }),
         ]
         .spacing(5)
         .into()
     };
 
+    let desc_input = text_input("Short note shown under the title", &draft.description)
+        .on_input(|value| Message::DraftEdited(DraftEdit::Description(value)))
+        .size(13)
+        .padding([8, 10])
+        .style(theme::form_input(palette));
     let desc_row = column![
         text("Description (optional)").size(12).color(palette.muted),
-        text_input("Short note shown under the title", &draft.description)
-            .on_input(|value| Message::DraftEdited(DraftEdit::Description(value)))
-            .size(13)
-            .padding([8, 10])
-            .style(theme::form_input(palette)),
+        shortcut_field(desc_input, |key, modifiers| {
+            app.is_shortcut(key, modifiers)
+        }),
     ]
     .spacing(5);
 

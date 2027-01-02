@@ -1,5 +1,5 @@
 use super::model::{Confirm, PaletteMode, SearchItem, confirmed};
-use super::{App, ExternalEvent, MAX_CACHED_CLIP_THUMBS, Message, ScriptRunState};
+use super::{App, MAX_CACHED_CLIP_THUMBS, Message, ScriptRunState};
 use crate::icons;
 use crate::keybinds::ParsedKeybinds;
 use fletch_core::apps;
@@ -15,7 +15,7 @@ use iced::widget::scrollable::RelativeOffset;
 use std::fmt::Display;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 const CLIP_THUMB_W: u32 = 64;
 const CLIP_THUMB_H: u32 = 48;
@@ -98,6 +98,86 @@ pub(super) fn dropline_result(
 
 pub(super) fn config_error_text(err: &std::io::Error) -> String {
     format!("config.json problem, settings are not saved: {err}")
+}
+
+/// Forward and coalesce script output chunks over a bounded channel so fast
+/// producers are throttled by back-pressure instead of growing memory unboundedly.
+pub(super) async fn forward_script_events(
+    run_id: u64,
+    mut events: mpsc::Receiver<ScriptEvent>,
+    tx: mpsc::Sender<(u64, ScriptEvent)>,
+) {
+    let mut pending = String::new();
+    let mut last_flush: Option<Instant> = None;
+    let flush_sleep = tokio::time::sleep(SCRIPT_OUTPUT_COALESCE);
+    tokio::pin!(flush_sleep);
+    let mut timer_active = false;
+
+    loop {
+        tokio::select! {
+            maybe_ev = events.recv() => {
+                match maybe_ev {
+                    Some(ScriptEvent::Output(chunk)) => {
+                        let ready_now =
+                            last_flush.is_none_or(|t| t.elapsed() >= SCRIPT_OUTPUT_COALESCE);
+                        if pending.is_empty() && ready_now {
+                            last_flush = Some(Instant::now());
+                            if tx.send((run_id, ScriptEvent::Output(chunk))).await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+
+                        pending.push_str(&chunk);
+                        if pending.len() >= SCRIPT_OUTPUT_MAX_COALESCE_BYTES {
+                            let batch = std::mem::take(&mut pending);
+                            timer_active = false;
+                            last_flush = Some(Instant::now());
+                            if tx.send((run_id, ScriptEvent::Output(batch))).await.is_err() {
+                                break;
+                            }
+                        } else if !timer_active {
+                            let wait = last_flush
+                                .and_then(|t| SCRIPT_OUTPUT_COALESCE.checked_sub(t.elapsed()))
+                                .unwrap_or(SCRIPT_OUTPUT_COALESCE);
+                            flush_sleep.as_mut().reset(tokio::time::Instant::now() + wait);
+                            timer_active = true;
+                        }
+                    }
+                    Some(other) => {
+                        let is_last = matches!(other, ScriptEvent::Finished { .. });
+                        if !pending.is_empty() {
+                            let batch = std::mem::take(&mut pending);
+                            if tx.send((run_id, ScriptEvent::Output(batch))).await.is_err() {
+                                break;
+                            }
+                        }
+                        timer_active = false;
+                        if tx.send((run_id, other)).await.is_err() || is_last {
+                            break;
+                        }
+                    }
+                    None => {
+                        if !pending.is_empty() {
+                            let batch = std::mem::take(&mut pending);
+                            let _ = tx.send((run_id, ScriptEvent::Output(batch))).await;
+                        }
+                        break;
+                    }
+                }
+            }
+            () = &mut flush_sleep, if timer_active => {
+                timer_active = false;
+                if !pending.is_empty() {
+                    let batch = std::mem::take(&mut pending);
+                    last_flush = Some(Instant::now());
+                    if tx.send((run_id, ScriptEvent::Output(batch))).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl App {
@@ -336,18 +416,45 @@ impl App {
         });
     }
 
+    pub(super) fn copy_action<F, E>(
+        &mut self,
+        f: F,
+        success_msg: Option<String>,
+        hide: bool,
+    ) -> Task<Message>
+    where
+        F: FnOnce() -> Result<(), E> + Send + 'static,
+        E: Display + Send + 'static,
+    {
+        self.clipboard_writes_in_flight += 1;
+        let task = Task::perform(
+            async move {
+                tokio::task::spawn_blocking(f)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map(|()| success_msg)
+                    .map_err(|e| e.to_string())
+            },
+            Message::ClipboardWriteCompleted,
+        );
+        if hide {
+            Task::batch([task, self.hide_window()])
+        } else {
+            task
+        }
+    }
+
     pub(super) fn copy_and_toast(
         &mut self,
         value: String,
         toast_msg: String,
         hide: bool,
     ) -> Task<Message> {
-        let task = blocking_action(move || clipboard::write_os_text(&value), Some(toast_msg));
-        if hide {
-            Task::batch([task, self.hide_window()])
-        } else {
-            task
-        }
+        self.copy_action(
+            move || clipboard::write_os_text(&value),
+            Some(toast_msg),
+            hide,
+        )
     }
 
     pub(super) fn activate_instant(&mut self) -> Task<Message> {
@@ -461,16 +568,15 @@ impl App {
             SearchItem::Snippet(snippet) => {
                 let template = snippet.content;
                 let name = snippet.name;
-                let hide = self.hide_window();
-                let task = blocking_action(
+                self.copy_action(
                     move || {
                         let clip = clipboard::read_os_text().unwrap_or_default();
                         let expanded = scripts::expand_snippet(&template, &clip);
                         clipboard::write_os_text(&expanded)
                     },
                     Some(format!("Copied snippet \"{name}\"")),
-                );
-                Task::batch([task, hide])
+                    true,
+                )
             }
             SearchItem::File(file) => {
                 let path = file.path;
@@ -481,12 +587,7 @@ impl App {
             }
             SearchItem::Emoji { glyph, .. } => {
                 let text = glyph.clone();
-                let hide = self.hide_window();
-                let task = blocking_action(
-                    move || clipboard::write_os_text(&text),
-                    Some(format!("Copied {glyph}")),
-                );
-                Task::batch([task, hide])
+                self.copy_and_toast(text, format!("Copied {glyph}"), true)
             }
             SearchItem::OpenMode { target, .. } => self.switch_mode(target),
         }
@@ -537,7 +638,9 @@ impl App {
                 if let Some(text) = text {
                     clipboard::write_os_text(&text).map_err(|e| e.to_string())?;
                 }
-                let finished = std::process::Command::new("dropline")
+                let mut cmd = std::process::Command::new("dropline");
+                fletch_core::sanitize_child_env(&mut cmd);
+                let finished = cmd
                     .args(&args)
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
@@ -568,6 +671,7 @@ impl App {
         if script.mode == ScriptMode::Silent {
             let script_clone = script.clone();
             let title = script.title.clone();
+            self.running_silent_scripts += 1;
             self.set_toast(format!("Running {title}…"), false);
             let switch_task = if self.mode != PaletteMode::Search {
                 self.switch_mode(PaletteMode::Search)
@@ -596,115 +700,11 @@ impl App {
 
         let interactive = script.mode == ScriptMode::Interactive;
         match scripts::spawn_script_stream(&script, arg.as_deref()) {
-            Ok(mut stream) => {
+            Ok(stream) => {
                 self.script_run_seq = self.script_run_seq.wrapping_add(1);
                 let run_id = self.script_run_seq;
-                let tx = self.ext_tx.clone();
-                tokio::spawn(async move {
-                    let mut pending = String::new();
-                    let mut last_flush: Option<Instant> = None;
-                    let flush_sleep = tokio::time::sleep(SCRIPT_OUTPUT_COALESCE);
-                    tokio::pin!(flush_sleep);
-                    let mut timer_active = false;
-
-                    loop {
-                        tokio::select! {
-                            maybe_ev = stream.events.recv() => {
-                                match maybe_ev {
-                                    Some(ScriptEvent::Output(chunk)) => {
-                                        let ready_now = last_flush
-                                            .is_none_or(|t| t.elapsed() >= SCRIPT_OUTPUT_COALESCE);
-                                        if pending.is_empty() && ready_now {
-                                            last_flush = Some(Instant::now());
-                                            if tx
-                                                .send(ExternalEvent::Script(
-                                                    run_id,
-                                                    ScriptEvent::Output(chunk),
-                                                ))
-                                                .is_err()
-                                            {
-                                                break;
-                                            }
-                                            continue;
-                                        }
-
-                                        pending.push_str(&chunk);
-                                        if pending.len() >= SCRIPT_OUTPUT_MAX_COALESCE_BYTES {
-                                            let batch = std::mem::take(&mut pending);
-                                            timer_active = false;
-                                            last_flush = Some(Instant::now());
-                                            if tx
-                                                .send(ExternalEvent::Script(
-                                                    run_id,
-                                                    ScriptEvent::Output(batch),
-                                                ))
-                                                .is_err()
-                                            {
-                                                break;
-                                            }
-                                        } else if !timer_active {
-                                            let wait = last_flush
-                                                .and_then(|t| {
-                                                    SCRIPT_OUTPUT_COALESCE.checked_sub(t.elapsed())
-                                                })
-                                                .unwrap_or(SCRIPT_OUTPUT_COALESCE);
-                                            flush_sleep
-                                                .as_mut()
-                                                .reset(tokio::time::Instant::now() + wait);
-                                            timer_active = true;
-                                        }
-                                    }
-                                    Some(other) => {
-                                        let is_last = matches!(other, ScriptEvent::Finished { .. });
-                                        if !pending.is_empty() {
-                                            let batch = std::mem::take(&mut pending);
-                                            if tx
-                                                .send(ExternalEvent::Script(
-                                                    run_id,
-                                                    ScriptEvent::Output(batch),
-                                                ))
-                                                .is_err()
-                                            {
-                                                break;
-                                            }
-                                        }
-                                        timer_active = false;
-                                        let _ = tx.send(ExternalEvent::Script(run_id, other));
-                                        if is_last {
-                                            break;
-                                        }
-                                    }
-                                    None => {
-                                        if !pending.is_empty() {
-                                            let batch = std::mem::take(&mut pending);
-                                            let _ = tx.send(ExternalEvent::Script(
-                                                run_id,
-                                                ScriptEvent::Output(batch),
-                                            ));
-                                        }
-                                        break;
-                                    }
-                                }
-                            }
-                            () = &mut flush_sleep, if timer_active => {
-                                timer_active = false;
-                                if !pending.is_empty() {
-                                    let batch = std::mem::take(&mut pending);
-                                    last_flush = Some(Instant::now());
-                                    if tx
-                                        .send(ExternalEvent::Script(
-                                            run_id,
-                                            ScriptEvent::Output(batch),
-                                        ))
-                                        .is_err()
-                                    {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                });
+                let tx = self.script_tx.clone();
+                tokio::spawn(forward_script_events(run_id, stream.events, tx));
                 self.script_run = Some(ScriptRunState::started(
                     run_id,
                     script.title,
@@ -734,13 +734,23 @@ impl App {
         }
     }
 
+    /// True when no user work, running script, unseen result, or unhanded X11
+    /// clipboard ownership would be disrupted by restarting the daemon.
+    pub(super) fn is_idle_for_restart(&self) -> bool {
+        !self.exiting
+            && self.script_run.is_none()
+            && self.running_silent_scripts == 0
+            && !scripts::has_running_scripts()
+            && !self.toast.as_ref().is_some_and(|t| t.expires_at.is_none())
+            && self.clipboard_writes_in_flight == 0
+            && !self.mode.has_draft()
+            && !clipboard::should_delay_restart_for_clipboard()
+    }
+
     /// True when the palette is idle and the binary on disk has been replaced,
     /// so restarting the daemon is safe and invisible to the user.
     pub(super) fn can_auto_restart(&self) -> bool {
-        !self.exiting
-            && !self.script_run.as_ref().is_some_and(|r| r.running)
-            && !self.mode.has_draft()
-            && crate::reexec::binary_updated()
+        self.is_idle_for_restart() && crate::reexec::binary_updated()
     }
 
     pub(super) fn restart_daemon(&mut self, arg: &'static str) -> Task<Message> {

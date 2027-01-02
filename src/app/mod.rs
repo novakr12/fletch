@@ -55,6 +55,7 @@ pub(super) const CLIP_ROW_PITCH: f32 = CLIP_ROW_HEIGHT + ROW_GAP;
 pub(super) const SEARCH_LIST_PAD_Y: f32 = 4.0;
 pub(super) const CLIP_LIST_PAD_Y: f32 = 2.0;
 const BLUR_GRACE_MS: u128 = 350;
+const TRAY_BLUR_DEBOUNCE_MS: u128 = 300;
 const TOAST_TTL_SECS: u64 = 3;
 const QUESTION_PAUSE: Duration = Duration::from_secs(2);
 #[cfg(target_os = "linux")]
@@ -65,11 +66,14 @@ const LOG_PAGE_SCROLL: f32 = 300.0;
 pub(super) const MAX_CACHED_ICONS: usize = 128;
 pub(super) const MAX_CACHED_CLIP_THUMBS: usize = 48;
 pub(super) const MAX_SCRIPT_LOG_LINES: usize = 500;
+pub(super) const SCRIPT_EVENT_CHANNEL_CAPACITY: usize = 16;
 
 pub struct ScriptRunState {
     pub run_id: u64,
     pub title: String,
     pub terminal: TerminalBuffer,
+    /// Output before the log's line limits cut it, for parsing JSON results.
+    pub raw_output: String,
     pub running: bool,
     pub interactive: bool,
     pub input: String,
@@ -103,6 +107,7 @@ impl ScriptRunState {
             run_id,
             title,
             terminal: TerminalBuffer::new(MAX_SCRIPT_LOG_LINES),
+            raw_output: String::new(),
             running: true,
             interactive,
             input: String::new(),
@@ -146,12 +151,20 @@ pub enum ExternalEvent {
     Shutdown,
 }
 
-static EXTERNAL_RX: OnceLock<Mutex<Option<UnboundedReceiver<ExternalEvent>>>> = OnceLock::new();
+struct ExternalReceivers {
+    ext: UnboundedReceiver<ExternalEvent>,
+    script: mpsc::Receiver<(u64, ScriptEvent)>,
+}
 
-fn store_external_rx(rx: UnboundedReceiver<ExternalEvent>) {
+static EXTERNAL_RX: OnceLock<Mutex<Option<ExternalReceivers>>> = OnceLock::new();
+
+fn store_external_rx(
+    ext: UnboundedReceiver<ExternalEvent>,
+    script: mpsc::Receiver<(u64, ScriptEvent)>,
+) {
     let slot = EXTERNAL_RX.get_or_init(|| Mutex::new(None));
     if let Ok(mut guard) = slot.lock() {
-        *guard = Some(rx);
+        *guard = Some(ExternalReceivers { ext, script });
     }
 }
 
@@ -163,14 +176,31 @@ fn build_external_stream() -> impl Stream<Item = Message> + use<> {
     stream::channel(
         32,
         move |mut tx: futures_mpsc::Sender<Message>| async move {
-            let rx = EXTERNAL_RX
+            let receivers = EXTERNAL_RX
                 .get()
                 .and_then(|slot| slot.lock().ok().and_then(|mut g| g.take()));
-            let Some(mut rx) = rx else {
+            let Some(mut receivers) = receivers else {
                 return;
             };
-            while let Some(ev) = rx.recv().await {
-                let _ = tx.send(Message::External(ev)).await;
+            let mut script_open = true;
+            loop {
+                let ev = tokio::select! {
+                    biased;
+                    maybe_ext = receivers.ext.recv() => match maybe_ext {
+                        Some(ev) => ev,
+                        None => break,
+                    },
+                    maybe_script = receivers.script.recv(), if script_open => match maybe_script {
+                        Some((run_id, ev)) => ExternalEvent::Script(run_id, ev),
+                        None => {
+                            script_open = false;
+                            continue;
+                        }
+                    },
+                };
+                if tx.send(Message::External(ev)).await.is_err() {
+                    break;
+                }
             }
         },
     )
@@ -335,6 +365,7 @@ pub enum Message {
         result: Result<fletch_core::scripts::ScriptOutput, String>,
     },
     ActionCompleted(Result<Option<String>, String>),
+    ClipboardWriteCompleted(Result<Option<String>, String>),
     AnimationFrame(Instant),
     ToastTick,
     Back,
@@ -409,12 +440,14 @@ pub struct App {
     window_focused: bool,
     open_pending: bool,
     pub(super) opened_at: Option<Instant>,
+    pub(super) blur_hidden_at: Option<Instant>,
     pub(super) toast: Option<Toast>,
     pub(super) loading_files: bool,
     files_refresh_busy: bool,
     pub(super) clipboard_poll_busy: bool,
     clipboard_poll_again: bool,
     pub(super) clipboard_live: bool,
+    pub(super) clipboard_program_missing: bool,
     pub(super) system_dark: bool,
     pub(super) search_input_id: Id,
     pub(super) script_arg_input_id: Id,
@@ -424,7 +457,9 @@ pub struct App {
     pub(super) script_stdin_id: Id,
     pub(super) script_run: Option<ScriptRunState>,
     pub(super) script_run_seq: u64,
-    pub(super) ext_tx: mpsc::UnboundedSender<ExternalEvent>,
+    pub(super) running_silent_scripts: usize,
+    pub(super) clipboard_writes_in_flight: usize,
+    pub(super) script_tx: mpsc::Sender<(u64, ScriptEvent)>,
     pub(super) selection_y: f32,
     pub(super) selection_target_y: f32,
     pub(super) scroll_y: f32,
@@ -442,7 +477,9 @@ pub struct App {
 impl App {
     pub fn boot(start_hidden: bool, initial_mode: PaletteMode) -> (Self, Task<Message>) {
         let (ext_tx, ext_rx) = mpsc::unbounded_channel::<ExternalEvent>();
-        store_external_rx(ext_rx);
+        let (script_tx, script_rx) =
+            mpsc::channel::<(u64, ScriptEvent)>(SCRIPT_EVENT_CHANNEL_CAPACITY);
+        store_external_rx(ext_rx, script_rx);
         let (ipc_tx, mut ipc_rx) = mpsc::unbounded_channel::<IpcCommand>();
         let mut app = Self::new(
             ConfigFile::new(config::config_path()),
@@ -451,7 +488,7 @@ impl App {
             ClipboardHistory::load(),
             clipboard::clipboard_history_path(),
             ipc_tx.clone(),
-            ext_tx.clone(),
+            script_tx,
         );
 
         #[cfg(unix)]
@@ -526,7 +563,7 @@ impl App {
         clipboard: ClipboardHistory,
         clipboard_path: PathBuf,
         ipc_tx: mpsc::UnboundedSender<IpcCommand>,
-        ext_tx: mpsc::UnboundedSender<ExternalEvent>,
+        script_tx: mpsc::Sender<(u64, ScriptEvent)>,
     ) -> Self {
         let (config, config_error) = match config_file.sync(&Config::default()) {
             Ok(config) => (config, None),
@@ -537,6 +574,7 @@ impl App {
         let system_dark = true;
         let (cached_theme, cached_palette) =
             theme::resolve_theme(config.theme, system_dark, &config.accent_hex);
+        let last_polled_clip_id = clipboard.last_seen_id.clone();
 
         let mut app = Self {
             config,
@@ -577,12 +615,14 @@ impl App {
             window_focused: false,
             open_pending: false,
             opened_at: None,
+            blur_hidden_at: None,
             toast: None,
             loading_files: true,
             files_refresh_busy: false,
             clipboard_poll_busy: false,
             clipboard_poll_again: false,
             clipboard_live: true,
+            clipboard_program_missing: false,
             system_dark,
             search_input_id: Id::new("fletch-search-input"),
             script_arg_input_id: Id::new("fletch-script-arg-input"),
@@ -592,7 +632,9 @@ impl App {
             script_stdin_id: Id::new("fletch-script-stdin"),
             script_run: None,
             script_run_seq: 0,
-            ext_tx,
+            running_silent_scripts: 0,
+            clipboard_writes_in_flight: 0,
+            script_tx,
             selection_y: 0.0,
             selection_target_y: 0.0,
             scroll_y: 0.0,
@@ -600,7 +642,7 @@ impl App {
             programmatic_scroll: None,
             results_viewport_h: None,
             last_frame: None,
-            last_polled_clip_id: None,
+            last_polled_clip_id,
             hovered_script_row: None,
             pending_confirm: None,
             update_check: UpdateCheck::default(),
@@ -716,7 +758,11 @@ impl App {
     }
 
     fn refresh_results(&mut self) -> Task<Message> {
-        let selected = (self.mode == PaletteMode::Search && self.selected_index > 0)
+        if self.mode != PaletteMode::Search {
+            self.recompute_search();
+            return Task::none();
+        }
+        let selected = (self.selected_index > 0)
             .then(|| self.selected_index - usize::from(self.has_instant_card()))
             .and_then(|index| self.cached_results.get(index))
             .map(|ranked| ranked.item.clone());
@@ -844,6 +890,7 @@ impl App {
                 self.recompute_clipboard_filter();
                 Task::batch([
                     self.sync_selection_target(true),
+                    self.ensure_clipboard_thumbnails(),
                     self.ensure_clipboard_preview(),
                 ])
             }
@@ -1082,6 +1129,7 @@ impl App {
                 }
                 Task::none()
             }
+            Message::ClipboardWriteCompleted(res) => self.on_clipboard_write_completed(res),
             Message::AnimationFrame(now) => self.on_animation_frame(now),
             Message::ToastTick => {
                 if self

@@ -1,4 +1,4 @@
-use super::actions::{blocking_action, reload_scripts};
+use super::actions::reload_scripts;
 use super::*;
 use fletch_core::clipboard::ClipboardKind;
 use fletch_core::config::Keybinds;
@@ -33,7 +33,16 @@ impl App {
         match ev {
             TrayEvent::Toggle => {
                 if self.window_id.is_some() {
+                    self.blur_hidden_at = None;
                     self.hide_window()
+                } else if self
+                    .blur_hidden_at
+                    .take()
+                    .is_some_and(|t| t.elapsed().as_millis() < TRAY_BLUR_DEBOUNCE_MS)
+                {
+                    // Clicking the taskbar/tray blurs and hides the palette on mouse-down
+                    // before mouse-up emits Toggle; ignore that immediate echo.
+                    Task::none()
                 } else {
                     self.show_window(Some(PaletteMode::Search))
                 }
@@ -58,6 +67,11 @@ impl App {
             match ev {
                 ScriptEvent::Output(chunk) => {
                     run.terminal.push_str(&chunk);
+                    let room = scripts::MAX_OUTPUT_BYTES.saturating_sub(run.raw_output.len());
+                    if room > 0 {
+                        run.raw_output
+                            .push_str(&chunk[..chunk.floor_char_boundary(room)]);
+                    }
                     if run.interactive
                         && run
                             .terminal
@@ -84,10 +98,15 @@ impl App {
                     run.success = Some(success);
                     run.error = error;
                     run.cancel = None;
+                    let raw = std::mem::take(&mut run.raw_output);
                     if success {
-                        let raw = run.terminal.iter_lines().collect::<Vec<_>>().join("\n");
+                        // The log is what is left after progress lines were redrawn.
                         run.structured_results =
-                            scripts::parse_script_results(&raw).unwrap_or_default();
+                            scripts::parse_script_results(&scripts::strip_ansi(&raw))
+                                .or_else(|| {
+                                    scripts::parse_script_results(&run.terminal.join_lines())
+                                })
+                                .unwrap_or_default();
                     }
                     if !run.follow_output && had_error {
                         run.has_unseen_output = true;
@@ -103,6 +122,9 @@ impl App {
         }
         if was_interactive_finish {
             self.reset_scroll_state();
+            if self.mode == PaletteMode::Search {
+                return operation::focus(self.search_input_id.clone());
+            }
         }
         if let Some(activity) = asking {
             return Task::perform(tokio::time::sleep(QUESTION_PAUSE), move |()| {
@@ -149,6 +171,7 @@ impl App {
                 .opened_at
                 .is_some_and(|t| t.elapsed().as_millis() > BLUR_GRACE_MS)
         {
+            self.blur_hidden_at = Some(Instant::now());
             return self.hide_window();
         }
         Task::none()
@@ -318,9 +341,9 @@ impl App {
         let Some(item) = self.clipboard.items.iter().find(|i| i.id == id).cloned() else {
             return Task::none();
         };
-        self.last_polled_clip_id = Some(id);
-        let hide = self.hide_window();
-        let task = blocking_action(
+        self.last_polled_clip_id = Some(id.clone());
+        self.clipboard.last_seen_id = Some(id);
+        self.copy_action(
             move || match item.kind {
                 ClipboardKind::Text => clipboard::write_os_text(&item.content),
                 ClipboardKind::Image => {
@@ -332,8 +355,8 @@ impl App {
                 }
             },
             Some("Copied from history".to_string()),
-        );
-        Task::batch([task, hide])
+            true,
+        )
     }
 
     pub(super) fn on_clipboard_toggle_pin(&mut self, id: String) -> Task<Message> {
@@ -348,9 +371,11 @@ impl App {
                 self.selected_index = new_idx;
                 return Task::batch([
                     self.sync_selection_target(false),
+                    self.ensure_clipboard_thumbnails(),
                     self.ensure_clipboard_preview(),
                 ]);
             }
+            return self.ensure_clipboard_thumbnails();
         }
         Task::none()
     }
@@ -394,6 +419,10 @@ impl App {
             return Task::none();
         }
         self.clipboard.clear_unpinned();
+        // A running poll may have stored an image that is not in the history yet.
+        if !self.clipboard_poll_busy {
+            self.clipboard.remove_orphan_images(&self.clipboard_path);
+        }
         self.selected_index = 0;
         self.clip_preview = None;
         self.clip_preview_pending = None;
@@ -420,6 +449,7 @@ impl App {
             editing_path: Some(script.path),
             title: script.title,
             description: script.description,
+            original_command: Some(body.clone()),
             command: body,
             is_multiline,
             mode: script.mode,
@@ -435,6 +465,7 @@ impl App {
             title,
             description,
             command,
+            original_command,
             is_multiline,
             mode,
             timeout_secs,
@@ -449,14 +480,36 @@ impl App {
         }
         let toast_title = title.trim().to_string();
         let updated = editing_path.is_some();
+        let command_edited = !is_multiline && original_command.as_deref() != Some(command.as_str());
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || match editing_path {
+                    Some(path) if command_edited => match original_command {
+                        Some(expected) => scripts::update_script_if_unchanged(
+                            &path,
+                            &title,
+                            &description,
+                            &expected,
+                            &command,
+                            mode,
+                            needs_arg,
+                            timeout_secs,
+                        ),
+                        None => scripts::update_script(
+                            &path,
+                            &title,
+                            &description,
+                            Some(command.as_str()),
+                            mode,
+                            needs_arg,
+                            timeout_secs,
+                        ),
+                    },
                     Some(path) => scripts::update_script(
                         &path,
                         &title,
                         &description,
-                        (!is_multiline).then_some(command.as_str()),
+                        None,
                         mode,
                         needs_arg,
                         timeout_secs,
@@ -568,7 +621,11 @@ impl App {
             return Task::none();
         }
         self.clipboard_poll_busy = true;
-        let last_id = self.last_polled_clip_id.clone();
+        // Copying an image again must store its PNG again if that was lost.
+        let last_id = self
+            .last_polled_clip_id
+            .clone()
+            .filter(|id| !self.clipboard.image_file_is_missing(id));
         let images_dir = clipboard::clipboard_images_dir();
         Task::perform(
             async move {
@@ -584,6 +641,7 @@ impl App {
 
     pub(super) fn on_clipboard_polled(&mut self, polled: PolledClipboard) -> Task<Message> {
         self.clipboard_poll_busy = false;
+        self.clipboard_program_missing = polled == PolledClipboard::MissingProgram;
         let max_items = self.config.max_clipboard_items;
         let selected = self
             .cached_clipboard_indices
@@ -592,26 +650,21 @@ impl App {
             .and_then(|&i| self.clipboard.items.get(i))
             .map(|item| item.id.clone());
         let changed = match polled {
-            PolledClipboard::Unchanged => false,
+            PolledClipboard::Unchanged | PolledClipboard::MissingProgram => false,
             PolledClipboard::Text(t) => {
                 let id = clipboard::text_id(&t);
                 if self.last_polled_clip_id.as_deref() == Some(id.as_str()) {
                     false
                 } else {
-                    self.last_polled_clip_id = Some(id);
+                    self.last_polled_clip_id = Some(id.clone());
+                    self.clipboard.last_seen_id = Some(id);
                     self.clipboard.push_text(t, max_items)
                 }
             }
-            PolledClipboard::ImageDuplicate(id) => {
-                if self.last_polled_clip_id.as_deref() == Some(id.as_str()) {
-                    false
-                } else {
-                    self.last_polled_clip_id = Some(id.clone());
-                    self.clipboard.bump_id(&id).unwrap_or(false)
-                }
-            }
-            PolledClipboard::ImageNew(item) => {
+            PolledClipboard::Image(item) => {
                 self.last_polled_clip_id = Some(item.id.clone());
+                self.clipboard.last_seen_id = Some(item.id.clone());
+                self.clip_thumbs.clear_failed();
                 self.clipboard.push_prepared_item(item, max_items)
             }
         };
@@ -666,6 +719,7 @@ impl App {
         title: String,
         result: Result<ScriptOutput, String>,
     ) -> Task<Message> {
+        self.running_silent_scripts = self.running_silent_scripts.saturating_sub(1);
         match result {
             Ok(output) if output.success => {
                 let waits_for_window = self.window_id.is_none();
@@ -681,6 +735,22 @@ impl App {
             Err(err) => {
                 self.set_toast(format!("{title} failed: {err}"), true);
             }
+        }
+        Task::none()
+    }
+
+    pub(super) fn on_clipboard_write_completed(
+        &mut self,
+        res: Result<Option<String>, String>,
+    ) -> Task<Message> {
+        self.clipboard_writes_in_flight = self.clipboard_writes_in_flight.saturating_sub(1);
+        match res {
+            Ok(Some(msg)) => self.set_toast(msg, false),
+            Ok(None) => {}
+            Err(err) => self.set_toast(err, true),
+        }
+        if self.window_id.is_none() && self.can_auto_restart() {
+            return self.restart_daemon("--daemon");
         }
         Task::none()
     }
